@@ -97,10 +97,13 @@ RUN unzip -q /tmp/codeql.zip -d /opt \
     && /opt/codeql/codeql version \
     && mkdir -p /opt/codeql/packages
 
+COPY scripts/codeql-packs-closure.sh /opt/codeql-packs-closure.sh
+
 RUN /opt/codeql/codeql pack download --dir /opt/codeql/packages \
       codeql/java-all@9.2.0 \
       codeql/python-all@7.2.8 \
-      codeql/javascript-all@2.10.4
+      codeql/javascript-all@2.10.4 \
+    && bash /opt/codeql-packs-closure.sh /opt/codeql/codeql /opt/codeql/packages
 
 RUN aria2c --file-allocation=none --continue=true --max-tries=10 --retry-wait=5 \
       --split=16 --max-connection-per-server=16 --min-split-size=8M \

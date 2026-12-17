@@ -653,7 +653,11 @@ func joernNameRegex(patterns []Pattern) (string, error) {
 			if !safeJoernRegex(raw) {
 				continue
 			}
-			alternative = "(?:" + raw + ")"
+			sanitized := sanitizeRegexFragment(raw)
+			if sanitized == "" {
+				continue
+			}
+			alternative = "(?:" + sanitized + ")"
 		default:
 			continue
 		}
@@ -671,6 +675,32 @@ func joernNameRegex(patterns []Pattern) (string, error) {
 	}
 	sort.Strings(alternatives)
 	return "(?i).*(?:" + strings.Join(alternatives, "|") + ").*", nil
+}
+
+// sanitizeRegexFragment returns a valid regex for a registry regex fragment.
+// Fragments that already compile as a Go regexp are kept verbatim; fragments
+// that do not (upstream patterns with unescaped literal parentheses, e.g.
+// "FileResponse|open(|File(|sendfile") are reinterpreted as literal
+// alternations with every top-level '|' branch regexp-quoted, so an invalid
+// fragment can never reach the Joern (Java) regex compiler.
+func sanitizeRegexFragment(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if _, err := regexp.Compile(trimmed); err == nil {
+		return trimmed
+	}
+	branches := strings.Split(trimmed, "|")
+	escaped := make([]string, 0, len(branches))
+	for _, branch := range branches {
+		branch = strings.TrimSpace(branch)
+		if branch == "" {
+			continue
+		}
+		escaped = append(escaped, regexp.QuoteMeta(branch))
+	}
+	return strings.Join(escaped, "|")
 }
 
 var safeJoernRegexPattern = regexp.MustCompile(`^[A-Za-z0-9_ \\.\^$\|?*+()\[\]{}@:,-]+$`)
