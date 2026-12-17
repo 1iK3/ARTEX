@@ -89,7 +89,10 @@ const (
 
 var (
 	sinkIdentifierPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-	genericSinkNames      = map[string]struct{}{
+	// qualifiedSinkPattern matches a full dotted symbol (requests.get,
+	// io.open, os.path.join) — precise enough to survive the generic-skip.
+	qualifiedSinkPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)+$`)
+	genericSinkNames     = map[string]struct{}{
 		"get":     {},
 		"set":     {},
 		"read":    {},
@@ -274,8 +277,15 @@ func buildPrescanMatchers(plan Plan, reg Registry) ([]prescanMatcher, []string, 
 			for _, definition := range byCWE[cwe] {
 				symbol, ok := shortSinkSymbol(definition.Symbol)
 				if !ok {
-					skippedSymbols[definition.Symbol] = struct{}{}
-					continue
+					// Generic or too-short short forms (open/get/read...) stay
+					// noise-skipped, but a qualified full symbol (requests.get,
+					// io.open, os.path.join) is precise enough to keep.
+					if full := qualifiedSinkSymbol(definition.Symbol); full != "" {
+						symbol, ok = full, true
+					} else {
+						skippedSymbols[definition.Symbol] = struct{}{}
+						continue
+					}
 				}
 				if _, exists := seenSymbols[symbol]; exists {
 					continue
@@ -328,6 +338,24 @@ func shortSinkSymbol(raw string) (string, bool) {
 		return "", false
 	}
 	return candidate, true
+}
+
+// qualifiedSinkSymbol returns the full dotted symbol when the short form is
+// generic or too short to match usefully (open/get/read...). Qualified symbols
+// (requests.get, io.open, std.fs.File.open) stay precise, so they can remain
+// discoverable, while bare generic names are still skipped as noise. It
+// returns "" when the symbol carries no qualified prefix.
+func qualifiedSinkSymbol(raw string) string {
+	candidate := strings.TrimSpace(raw)
+	if idx := strings.IndexByte(candidate, '('); idx >= 0 {
+		candidate = candidate[:idx]
+	}
+	candidate = strings.ReplaceAll(candidate, "::", ".")
+	candidate = strings.TrimSpace(candidate)
+	if !qualifiedSinkPattern.MatchString(candidate) {
+		return ""
+	}
+	return candidate
 }
 
 func isMinifiedPath(relSlash string) bool {

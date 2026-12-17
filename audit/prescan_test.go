@@ -111,12 +111,17 @@ func TestPrescanFiltersShortAndGenericSymbols(t *testing.T) {
 	}
 	registry := Registry{Sinks: map[string][]SinkDefinition{
 		Java: {
+			// Bare generic or too-short symbols stay skipped: counting them
+			// as skipped keeps the noise budget visible.
+			{CWEID: "CWE-999", Symbol: "get", Kind: "sink"},
+			{CWEID: "CWE-999", Symbol: "ab", Kind: "sink"},
+			{CWEID: "CWE-999", Symbol: "open", Kind: "sink"},
+			{CWEID: "CWE-999", Symbol: "run", Kind: "sink"},
+			// A qualified fallback is promoted to a matcher instead of being
+			// skipped (it stays precise), so it does not count as skipped.
 			{CWEID: "CWE-999", Symbol: "x.get", Kind: "sink"},
-			{CWEID: "CWE-999", Symbol: "x.ab", Kind: "sink"},
 			{CWEID: "CWE-999", Symbol: "x.sourceSym", Kind: "source"},
 			{CWEID: "CWE-999", Symbol: "x.dangerousCall", Kind: "sink"},
-			{CWEID: "CWE-999", Symbol: "x.open", Kind: "sink"},
-			{CWEID: "CWE-999", Symbol: "x.run", Kind: "sink"},
 		},
 	}}
 	result, err := Prescan(root, profile, prescanPlan(Java, "CWE-999"), registry, PrescanLimits{})

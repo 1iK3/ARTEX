@@ -428,7 +428,7 @@ server/verifier（新编排，复用 audit_deps 接口）
 **P0-D 供应链基线 — 部分完成**：
 - ✅ `jwt.key` 已 gitignore 且未入库；`selfupdate` 已有 sha256sum 校验 + 暂存件复验 + 3 次失败回滚（1iK3 借鉴）。
 - ✅ 依赖锁：CodeQL 2.27.3、Joern 4.0.535、Codex/OpenCode/Claude CLI 已固定；本次新增 `ARG CODEGRAPH_VERSION=1.6.7`（原 `@latest` 未锁，npm 实查 1.6.7 后固定）。
-- ✅ `feat/code-audit` 远端已存在（origin/feat/code-audit @ f20a808，本地 0/0 无超前）。P0 新提交**待推送**：本机直连 GitHub 443 不通、127.0.0.1:7890 代理未运行 → 网络恢复后 `git push origin feat/code-audit`。
+- ✅ `feat/code-audit` 远端已存在（origin/feat/code-audit @ f20a808，本地 0/0 无超前）。P0 主力提交已推送：`f20a808..b79848c`（d1c992f P0 主体、8b947ed 文档、901b5bc 外部 worker 锚定、028bc99 bench 过滤、13a3e1c 文档、b79848c 真值复核）；`d3e2dc6`（第 3 轮 prescan 限定符号 + 夹具锚定测试）本地已提交，GitHub 连接中断待重试（网络恢复后 `git push origin feat/code-audit`）。
 - ⏳ 多账号隔离（CodeScan-Artex 模式）、DongTai/OpenRASP 版本固定与 AGPL 核对：随 P1-2 立项时执行。
 
 **P0 E2E 验收清单（kali 容器，docker 环境执行）**：
@@ -438,6 +438,11 @@ server/verifier（新编排，复用 audit_deps 接口）
 4. 跑 fastjson-1.2.83 fixture：4 个站点（JSON.parse:175、checkAutoType:1299、getResourceAsStream:1484、DefaultJSONParser.parse:315）按优先级触发 S4D 深挖，`getResourceAsStream:1484` 应最先派发；审计活动流出现"S4D"派发记录；每个 S4D 意图有 benign/candidate 回执，覆盖行状态更新为 benign/candidate。
 5. `audit/bench` 全量跑：`go test ./audit/bench -tags bench`（配 `ARTEX_BENCH_REPORT`）输出 P/R/F1 与站点命中明细。**本地已预验证（2026-12-17，合成报告）**：路径归一化（目标前缀剥离、`:42` 行号后缀）、CWE 别名匹配（CWE-327→CWE-347）、`refuted` 排除、双数据集加载均正确；评分管线可用 `ARTEX_BENCH_DATASET=java-sec-code` 限定单数据集（新提交 "feat(audit/bench): optional ARTEX_BENCH_DATASET filter"）。
 6. 回归：`go test ./...` 全绿；`git status` 无意外残留（skills/ 保持 untracked 属预期）。
+
+**P0 收尾补充（12-17 第 3 轮）— prescan 限定符号覆盖 + 夹具锚定测试**：
+- `audit/prescan.go` 增 `qualifiedSinkSymbol`：短符号因泛型/过短被跳时，完整符号带限定符（`requests.get`/`io.open`/`os.path.join`，`::` 归一为 `.`，`(` 后截断）则提升为精确 matcher（site.Symbol 用完整符号）；裸 `open`/`get` 仍跳过。
+- 新增 `audit/fixtureprescan_test.go`：锚定三份基准夹具的 prescan 期望（python CWE-918 `requests.get@app.py:17`、node exec@8/merge@12、java executeQuery@16/exec@25 且 Receiver=Runtime.getRuntime），直接支撑 E2E 清单 ②③ 项；配套 `TestQualifiedSinkSymbol`/`TestPrescanPythonQualifiedSinkSymbols` 单测；既有 `TestPrescanFiltersShortAndGenericSymbols` 语义随新规则更新。
+- 已知遗留（P1 调优项）：① **Python 裸 `open` 不产生站点**（泛型跳过的设计取舍；`io.open`/`os.open` 等限定形式已覆盖）——E2E ② 项的 finding 级 `sink_sites` 由 worker 报告合并（A1）保证，与 prescan 标签无关；② **注释/字符串噪声**：prescan 不剥离注释（Java 夹具注释中 `exec` 词、python 路由串 `"fetch"` 产生噪声站点）→ P1 按语言做注释剥离或对站点做"注释行嫌疑"降权。
 
 **开放问题**（待用户拍板）：
 1. P1-2（IAST MVP）是否本期启动？还是先完成 P0-1..P0-4（约 2 周）再立项？
