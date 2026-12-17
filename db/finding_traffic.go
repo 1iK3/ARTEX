@@ -390,11 +390,13 @@ type defectCandidate struct {
 
 // defectCandidatesTx lists existing findings in taskID whose canonical
 // dedupe_key starts with "CWE|normalized_path|", i.e. same CWE and same file.
-// Rows are locked so concurrent merges serialize on the same survivors.
+// Rows are locked so concurrent merges serialize on the same survivors. The
+// prefix is escaped and then suffixed with "%" so the LIKE really is a prefix
+// match (a bare escaped prefix would only match the exact truncated key).
 func defectCandidatesTx(ctx context.Context, tx *sql.Tx, taskID int64, cwe, codePath string) ([]defectCandidate, error) {
 	prefix := fmt.Sprintf("%s|%s|", strings.TrimSpace(cwe), audit.NormalizeCodePath(codePath))
 	rows, err := tx.QueryContext(ctx, `SELECT id, dedupe_key, code_evidence FROM findings
-WHERE task_id=$1 AND dedupe_key LIKE $2 ESCAPE '\' FOR UPDATE`, taskID, escapeLike(prefix))
+WHERE task_id=$1 AND dedupe_key LIKE $2 ESCAPE '\' FOR UPDATE`, taskID, escapeLike(prefix)+"%")
 	if err != nil {
 		return nil, err
 	}

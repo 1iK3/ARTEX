@@ -56,26 +56,28 @@ func defectMergeTask(t *testing.T, d *DB) (*Task, *ExplorationStore) {
 	return task, d.Exploration(task.ExplorationID)
 }
 
-func defectMergeRecord(t *testing.T, store *ExplorationStore, cwe, path, title string, line int, symbol, status string, confidence float64) (*RecordedFinding, error) {
+func defectMergeRecord(t *testing.T, task *Task, store *ExplorationStore, cwe, path, title string, line int, symbol, status string, confidence float64) (*RecordedFinding, error) {
 	t.Helper()
 	raw := defectMergeEvidence(cwe, path, title, line, symbol, status, confidence)
 	return store.RecordFinding(context.Background(), RecordFindingInput{
-		VulnClass:    cwe,
-		Name:         title,
-		Severity:     audit.SeverityMedium,
-		Summary:      title,
-		Evidence:     "poc: curl -v http://target/upload?name=..%2fetc%2fpasswd",
-		Worker:       "code_worker",
-		CWEID:        cwe,
-		CodePath:     path,
-		CodeLine:     line,
-		CodeSymbol:   symbol,
-		Confidence:   confidence,
-		Verification: status,
-		DedupeKey:    audit.DedupeKey(cwe, path, line, symbol),
-		CodeEvidence: raw,
-		AuditRound:   1,
-		AuditPhase:   "S3",
+		TaskID:        task.ID,
+		ExplorationID: task.ExplorationID,
+		VulnClass:     cwe,
+		Name:          title,
+		Severity:      audit.SeverityMedium,
+		Summary:       title,
+		Evidence:      "poc: curl -v http://target/upload?name=..%2fetc%2fpasswd",
+		Worker:        "code_worker",
+		CWEID:         cwe,
+		CodePath:      path,
+		CodeLine:      line,
+		CodeSymbol:    symbol,
+		Confidence:    confidence,
+		Verification:  status,
+		DedupeKey:     audit.DedupeKey(cwe, path, line, symbol),
+		CodeEvidence:  raw,
+		AuditRound:    1,
+		AuditPhase:    "S3",
 	})
 }
 
@@ -91,13 +93,13 @@ func TestDefectMergeNearbyLines(t *testing.T) {
 	defer d.Close()
 	task, store := defectMergeTask(t, d)
 
-	a, err := defectMergeRecord(t, store, "CWE-22", "app.py", "Path traversal in download", 10, "open", audit.VerificationCandidate, 0.7)
+	a, err := defectMergeRecord(t, task, store, "CWE-22", "app.py", "Path traversal in download", 10, "open", audit.VerificationCandidate, 0.7)
 	if err != nil || a == nil || a.Duplicate || a.FindingID <= 0 {
 		t.Fatalf("first finding = %+v, %v", a, err)
 	}
 
 	// Nearby site (line 11) merges into the survivor: same id, duplicate=true.
-	b, err := defectMergeRecord(t, store, "CWE-22", "app.py", "Path traversal in download", 11, "send_file", audit.VerificationCandidate, 0.75)
+	b, err := defectMergeRecord(t, task, store, "CWE-22", "app.py", "Path traversal in download", 11, "send_file", audit.VerificationCandidate, 0.75)
 	if err != nil || b == nil {
 		t.Fatalf("second finding = %+v, %v", b, err)
 	}
@@ -128,7 +130,7 @@ func TestDefectMergeNearbyLines(t *testing.T) {
 	}
 
 	// A distant site is a separate defect.
-	c, err := defectMergeRecord(t, store, "CWE-22", "app.py", "Path traversal in read", 100, "read_text", audit.VerificationCandidate, 0.7)
+	c, err := defectMergeRecord(t, task, store, "CWE-22", "app.py", "Path traversal in read", 100, "read_text", audit.VerificationCandidate, 0.7)
 	if err != nil || c == nil || c.Duplicate {
 		t.Fatalf("distant finding = %+v, %v", c, err)
 	}
@@ -138,7 +140,7 @@ func TestDefectMergeNearbyLines(t *testing.T) {
 
 	// An exact duplicate (same line+symbol) stays a plain dedupe hit and does
 	// not grow sink_sites again.
-	dup, err := defectMergeRecord(t, store, "CWE-22", "app.py", "Path traversal in download", 10, "open", audit.VerificationCandidate, 0.7)
+	dup, err := defectMergeRecord(t, task, store, "CWE-22", "app.py", "Path traversal in download", 10, "open", audit.VerificationCandidate, 0.7)
 	if err != nil || dup == nil || !dup.Duplicate || dup.FindingID != a.FindingID {
 		t.Fatalf("exact duplicate = %+v, %v", dup, err)
 	}
@@ -177,13 +179,13 @@ func TestDefectMergeVerificationUpgrade(t *testing.T) {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
 	defer d.Close()
-	_, store := defectMergeTask(t, d)
+	task, store := defectMergeTask(t, d)
 
-	a, err := defectMergeRecord(t, store, "CWE-89", "dao.go", "SQLi in find", 10, "query", audit.VerificationCandidate, 0.5)
+	a, err := defectMergeRecord(t, task, store, "CWE-89", "dao.go", "SQLi in find", 10, "query", audit.VerificationCandidate, 0.5)
 	if err != nil || a == nil || a.Duplicate {
 		t.Fatalf("candidate finding = %+v, %v", a, err)
 	}
-	b, err := defectMergeRecord(t, store, "CWE-89", "dao.go", "SQLi in find", 11, "query2", audit.VerificationConfirmed, 0.9)
+	b, err := defectMergeRecord(t, task, store, "CWE-89", "dao.go", "SQLi in find", 11, "query2", audit.VerificationConfirmed, 0.9)
 	if err != nil || b == nil || !b.Duplicate || b.FindingID != a.FindingID {
 		t.Fatalf("confirmed report = %+v, %v", b, err)
 	}
@@ -213,7 +215,7 @@ func TestDefectMergeVerificationUpgrade(t *testing.T) {
 	}
 
 	// A refuted re-report must NOT downgrade the surviving confirmed finding.
-	c, err := defectMergeRecord(t, store, "CWE-89", "dao.go", "SQLi in find", 12, "query3", audit.VerificationRefuted, 0.9)
+	c, err := defectMergeRecord(t, task, store, "CWE-89", "dao.go", "SQLi in find", 12, "query3", audit.VerificationRefuted, 0.9)
 	if err != nil || c == nil || !c.Duplicate || c.FindingID != a.FindingID {
 		t.Fatalf("refuted report = %+v, %v", c, err)
 	}
