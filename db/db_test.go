@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -53,11 +55,22 @@ func TestApplySchemaRetriesOnlyDeadlocks(t *testing.T) {
 
 // testDSN returns the configured DSN, skipping the test when neither the env var
 // nor a config file supplies one (DSN no longer has a built-in default).
+//
+// Safety: database tests create and delete real rows, so they must never run
+// against a database that also serves a live server. The canonical dev/E2E
+// database is named "artex" — testDSN refuses it and asks for a dedicated
+// test database (e.g. .../artex_test) instead. See the P0 E2E record
+// (docs/superpowers/specs/2026-12-17-...) for the incident that motivated this.
 func testDSN(t *testing.T) string {
 	t.Helper()
 	dsn, _, err := DSN()
 	if err != nil {
 		t.Skipf("no database config (%v) — skipping", err)
+	}
+	if u, perr := url.Parse(dsn); perr == nil {
+		if db := strings.TrimPrefix(u.Path, "/"); db == "artex" {
+			t.Skipf("refusing database tests against %q (live server database); point ARTEX_PG_DSN at a dedicated test database (e.g. .../artex_test)", db)
+		}
 	}
 	return dsn
 }
