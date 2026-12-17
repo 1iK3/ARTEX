@@ -436,7 +436,7 @@ server/verifier（新编排，复用 audit_deps 接口）
 2. 起 compose → 跑 python-flask fixture 审计：CWE-22 报告**单条** finding、`sink_sites` 含 `app.py:10 open` + `app.py:11 send_file` 两点（缺陷分组合并生效）。
 3. 跑 node-express fixture：#7 zip CWE-78 复核 → `confirmed`（pattern_check 清单生效；另 CWE-1321 站点出现 `pattern_evidence` 标记）。
 4. 跑 fastjson-1.2.83 fixture：4 个站点（JSON.parse:175、checkAutoType:1299、getResourceAsStream:1484、DefaultJSONParser.parse:315）按优先级触发 S4D 深挖，`getResourceAsStream:1484` 应最先派发；审计活动流出现"S4D"派发记录；每个 S4D 意图有 benign/candidate 回执，覆盖行状态更新为 benign/candidate。
-5. `audit/bench` 全量跑：`go test ./audit/bench -tags bench`（配 `ARTEX_BENCH_REPORT`）输出 P/R/F1 与站点命中明细。
+5. `audit/bench` 全量跑：`go test ./audit/bench -tags bench`（配 `ARTEX_BENCH_REPORT`）输出 P/R/F1 与站点命中明细。**本地已预验证（2026-12-17，合成报告）**：路径归一化（目标前缀剥离、`:42` 行号后缀）、CWE 别名匹配（CWE-327→CWE-347）、`refuted` 排除、双数据集加载均正确；评分管线可用 `ARTEX_BENCH_DATASET=java-sec-code` 限定单数据集（新提交 "feat(audit/bench): optional ARTEX_BENCH_DATASET filter"）。
 6. 回归：`go test ./...` 全绿；`git status` 无意外残留（skills/ 保持 untracked 属预期）。
 
 **开放问题**（待用户拍板）：
