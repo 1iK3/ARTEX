@@ -457,6 +457,16 @@ server/verifier（新编排，复用 audit_deps 接口）
 - **报告结构附带发现**：报告 finding 顶层即含 `cwe/path/line/symbol/sink_sites/verification/confidence`，`code_evidence` 独立存在且 `location` 可为空（AddCodeFinding 最小字段路径）——S4D 锚定校验（agent 工具层 + 外部 worker 层）作用于顶层字段，正常生效。
 - **第二轮（任务 #10/#11/#12，23:51 起）**：codeql 查询（task10: 17、task11: 12、task12: 14 条）逐条产出 SARIF、joern 同步执行，无 capability/正则错误；引擎批完成后进入 LLM 轮，终态报告落地后核 Gate-Engine 转绿、缺陷合并（python 单 finding）、CWE-1321 复核、bench 评分并回填本节。
 
+**P0 E2E 第二轮结果 + 缺陷合并回归修复（12-18 凌晨）**：
+- **engine 门禁转绿**：task10/12 终态报告 Gap-Engine 均无失败（codeql 19/19、20/20；joern 19/19、20/20 全 `done`，task12 的 codeql 有 3 个结果、joern 5 个结果），首轮 "Pack not installed / Unclosed group" 缺陷修复生效。
+- **S4D 双 owner 复现**：task10 `requests.get@app.py:17`（benign 3895/S4D candidate 3897）、task11 `exec@app.js:8`（scanned 3907/candidate 3909）、task12 `getResourceAsStream@17`（candidate 3916/benign 4019）；task12 报告含 CWE-470+CWE-94（`Class.forName(className)` 深挖产出）、CWE-22@17、CWE-754@19。
+- **CWE-1321 复核正确**：node 夹具无 `express.json()/urlencoded` → `req.body` undefined → `merge` for-in 无污染面；worker 以可达性证据判 **refuted**（并列 alternative_path 三条核查）。→ `fixture-node-express.json` 的 GT-2 期望已按事实修正（删除 CWE-1321、注明 body parser 缺失），基准口径与引擎结论对齐。
+- **Python CWE-22 单 finding ✓**（bench python-flask TP=2/FP=1/F1=80%，FP 为演示应用加固类附加 finding）；但发现 **A1 缺陷合并回归**：同任务同 CWE+文件、行距 1 的两次相邻报告（#155 `app.py:10 download` 与 #159 `app.py:10 open`）未合并成单 finding。
+- **根因**：`db/finding_traffic.go` 的 `defectCandidatesTx` 把 `escapeLike(prefix)`（无通配符的精确串 `CWE|path|`）直接绑定 `LIKE`，**缺结尾 `%`**——prefix 查询永远只匹配截断键本身，合并逻辑自 A1 起从未生效；db 单测此前因无 PG 一直 skip，故未暴露。已修复：`escapeLike(prefix)+"%"`
+- **测试接线修复**：`db/defect_merge_test.go` 的 `defectMergeRecord` 补 `TaskID/ExplorationID`（此前 TaskID=0 使合并守卫直接短路、测试只产生 task_id=NULL 孤儿行，测试本身从未覆盖合并路径）。修复后 `TestDefectMergeNearbyLines/VerificationUpgrade/AddCodeFindingPath` 在 WSL PG 上全绿（近行合并、强验证升级、精确重复仍走 dedupe）。
+- **首跑全量 db 测试（首次有 PG）**：除 `TestSideTaskArchiveVersions`（side-question 归档 counts=0）外全绿；该失败在干净工作树上同样复现，属历史遗留、与本轮改动无关 → 记入 P1 排查（`SnapshotTaskArchive` 的 side_question 计数）。
+- **已知环境约束**：LLM 意图分析器本轮两次报 `invalid intent JSON: unexpected EOF` → 已回退确定性意图（提示词层加固候选，P1）。
+
 **开放问题**（待用户拍板）：
 1. P1-2（IAST MVP）是否本期启动？还是先完成 P0-1..P0-4（约 2 周）再立项？
 2. 动态验证的默认审批粒度：任务级开关 + 单条确认（推荐），还是全自动跑（不推荐）？
