@@ -466,6 +466,8 @@ server/verifier（新编排，复用 audit_deps 接口）
 - **测试接线修复**：`db/defect_merge_test.go` 的 `defectMergeRecord` 补 `TaskID/ExplorationID`（此前 TaskID=0 使合并守卫直接短路、测试只产生 task_id=NULL 孤儿行，测试本身从未覆盖合并路径）。修复后 `TestDefectMergeNearbyLines/VerificationUpgrade/AddCodeFindingPath` 在 WSL PG 上全绿（近行合并、强验证升级、精确重复仍走 dedupe）。
 - **首跑全量 db 测试（首次有 PG）**：除 `TestSideTaskArchiveVersions`（side-question 归档 counts=0）外全绿；该失败在干净工作树上同样复现，属历史遗留、与本轮改动无关 → 记入 P1 排查（`SnapshotTaskArchive` 的 side_question 计数）。
 - **已知环境约束**：LLM 意图分析器本轮两次报 `invalid intent JSON: unexpected EOF` → 已回退确定性意图（提示词层加固候选，P1）。
+- **E2E 恢复插曲（12-18 01:05）**：合并修复二进制换入重启后，新建任务 117 长期停在 `created`（无 audit_sessions 行）。定位：**在 WSL 活库上跑 `go test ./db/` 污染了共享数据库**——测试套件删除了持久化的默认 LLM 配置（settings 中 llm 配置行），重启后引擎报 `no LLM provider configured — engine idle`，`admitTaskWhen` 将一切任务排队（"已排队：当前没有可运行的 LLM 配置，配置恢复后自动开始"，goals.go:214-215）；测试遗留的 4 个空名 pentest 任务（"worker config normalization"/"order-1797525180853121286-*"）也混入队列。处置：API 删除遗留任务 + `POST /api/llm` 恢复默认 provider（anthropic/deepseek-flash[1m]@api.deepseek.com/anthropic）→ FIFO 泵自动准入，任务 117 恢复执行。**教训（P1 基建，已落地）**：db 单测必须使用专用测试库——`db.testDSN` 与 `server.newManagerForTest` 现对 DSN 库名为 `artex` 的活库直接 skip 并提示改用 `.../artex_test`（提交 87bd106）；已用 `artex_test` 独立库复跑 `TestDefectMerge*` 三测全 PASS、活库三测全 SKIP 验证守卫。
+- **合并修复生产验证（任务 117，12-18 01:09 起，约 30min 完成）**：python-flask 重跑，会话状态 **done**（非 done_with_gaps；Gate-Engine success_rate=1.0、38 jobs、codeql/joern 均 1.0）；CWE-22 **单 finding**（confirmed 0.95，app.py:10，sink_sites=[download@10]——本轮 worker 仅上报一次，合并路径已由 PG 单测覆盖）；CWE-918 confirmed 0.95。bench：**fixture-python-flask TP=2 FP=2 FN=0 P=50% R=100% F1=66.67%**（FP 为演示加固类附加 finding 862/400）。合并修复（cf4fcd0）经单测+生产双轨验证，E2E 验收清单 ①③⑤ 完成，P0 全部闭环。
 
 **开放问题**（待用户拍板）：
 1. P1-2（IAST MVP）是否本期启动？还是先完成 P0-1..P0-4（约 2 周）再立项？
