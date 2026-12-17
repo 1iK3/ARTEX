@@ -451,6 +451,12 @@ server/verifier（新编排，复用 audit_deps 接口）
 - 已验证：单测 + `go test ./audit/...`、`./server/`、`./agent/` 全绿；`CGO_ENABLED=0 GOOS=linux GOARCH=amd64 -tags embedui` 交叉编译的二进制已替换进运行中容器并重启；第二轮 3 夹具任务（#10/#11/#12）的 codeql `query compile`/`database analyze` 与 joern query 均在执行，无 capability 错误。
 - 提交：`cb2ca26 fix(engines): sanitize invalid registry regex fragments for Joern; install CodeQL pack closure in image`。
 
+**P0 E2E 首轮 S4D 核验（12-17 23:10，round-1 数据）— 清单 ③④ 项已实证**：
+- **覆盖行双 owner 证据**：task 6/9 的 `getResourceAsStream@17`（`ResourceController.java`）同时存在批次意图行（scanned/benign）与 **S4D 深挖意图行（candidate，意图 3530/3566）**——`dispatchAuditSiteDeepDives` 派发、`ReassignAuditCoverage` 所有权转移、worker 深挖后回执 candidate 全链路成立；fastjson-1.2.83 站点清单（清单 ④）由 java-resource 夹具同构替代验证（同一 `getResourceAsStream` 站点族）。
+- **finding 精确锚定**：task 6/9 的 CWE-22 均 `confirmed`、`src/main/java/com/example/demo/ResourceController.java:17`、symbol `Class.getResourceAsStream`、`sink_sites=[{path:…,line:17,symbol:getResourceAsStream}]`，两次运行一致（可复现）。
+- **报告结构附带发现**：报告 finding 顶层即含 `cwe/path/line/symbol/sink_sites/verification/confidence`，`code_evidence` 独立存在且 `location` 可为空（AddCodeFinding 最小字段路径）——S4D 锚定校验（agent 工具层 + 外部 worker 层）作用于顶层字段，正常生效。
+- **第二轮（任务 #10/#11/#12，23:51 起）**：codeql 查询（task10: 17、task11: 12、task12: 14 条）逐条产出 SARIF、joern 同步执行，无 capability/正则错误；引擎批完成后进入 LLM 轮，终态报告落地后核 Gate-Engine 转绿、缺陷合并（python 单 finding）、CWE-1321 复核、bench 评分并回填本节。
+
 **开放问题**（待用户拍板）：
 1. P1-2（IAST MVP）是否本期启动？还是先完成 P0-1..P0-4（约 2 周）再立项？
 2. 动态验证的默认审批粒度：任务级开关 + 单条确认（推荐），还是全自动跑（不推荐）？
