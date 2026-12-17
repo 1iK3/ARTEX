@@ -4,6 +4,7 @@ package bench
 
 import (
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -12,6 +13,11 @@ import (
 //
 //	ARTEX_BENCH_REPORT=workspace/audit/42/report.json go test ./audit/bench -run TestBench -tags bench
 const BenchRunnerEnv = "ARTEX_BENCH_REPORT"
+
+// BenchRunnerDataset optionally restricts scoring to one bundled ground-truth
+// set ("java-sec-code" or "fastjson-1.2.83"). Without it, the report is scored
+// against every dataset — only meaningful when datasets share the same report.
+const BenchRunnerDataset = "ARTEX_BENCH_DATASET"
 
 // TestBenchGroundTruth scores the current report (ARTEX_BENCH_REPORT) against
 // the bundled ground-truth sets. Without the env var (or without a target
@@ -29,6 +35,9 @@ func TestBenchGroundTruth(t *testing.T) {
 	reportPath = expandHome(reportPath)
 
 	for _, name := range []string{"java-sec-code.json", "fastjson-1.2.83.json"} {
+		if dataset := os.Getenv(BenchRunnerDataset); dataset != "" && strings.TrimSuffix(name, ".json") != dataset {
+			continue
+		}
 		truth, err := LoadGroundTruth(DataDir() + "/" + name)
 		if err != nil {
 			t.Fatalf("load ground truth %s: %v", name, err)

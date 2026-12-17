@@ -31,6 +31,15 @@ ARTEX_BENCH_REPORT=.../report.json ARTEX_BENCH_TARGET=/path/to/java-sec-code \
 
 未设置 `ARTEX_BENCH_REPORT` 时该用例 skip 并说明原因。
 
+默认会把同一份报告对全部数据集评分（仅当数据集共享报告时才有意义）；
+单数据集跑分用 `ARTEX_BENCH_DATASET=java-sec-code`（或 `fastjson-1.2.83`）限定：
+
+```sh
+ARTEX_BENCH_REPORT=.../report.json ARTEX_BENCH_DATASET=java-sec-code \
+  ARTEX_BENCH_TARGET=/path/to/java-sec-code \
+  go test ./audit/bench -run TestBenchGroundTruth -tags bench -v
+```
+
 ## 评分口径
 
 - 只统计 `confirmed + candidate + design_intent` 三类 finding；`refuted` 不计入误报。
