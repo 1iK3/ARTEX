@@ -444,6 +444,13 @@ server/verifier（新编排，复用 audit_deps 接口）
 - 新增 `audit/fixtureprescan_test.go`：锚定三份基准夹具的 prescan 期望（python CWE-918 `requests.get@app.py:17`、node exec@8/merge@12、java executeQuery@16/exec@25 且 Receiver=Runtime.getRuntime），直接支撑 E2E 清单 ②③ 项；配套 `TestQualifiedSinkSymbol`/`TestPrescanPythonQualifiedSinkSymbols` 单测；既有 `TestPrescanFiltersShortAndGenericSymbols` 语义随新规则更新。
 - 已知遗留（P1 调优项）：① **Python 裸 `open` 不产生站点**（泛型跳过的设计取舍；`io.open`/`os.open` 等限定形式已覆盖）——E2E ② 项的 finding 级 `sink_sites` 由 worker 报告合并（A1）保证，与 prescan 标签无关；② **注释/字符串噪声**：prescan 不剥离注释（Java 夹具注释中 `exec` 词、python 路由串 `"fetch"` 产生噪声站点）→ P1 按语言做注释剥离或对站点做"注释行嫌疑"降权。
 
+**P0 E2E 第二轮（12-17 深夜）— 首轮暴露的两个引擎缺陷与修复**：
+- 首轮 3 夹具审计（任务 4/5/6 与 7/8/9）全部 `done_with_gaps`（round 1），根因不是链路而是两个引擎缺陷：
+  1. **CodeQL 包依赖闭包缺失**：`docker build` 时 `codeql pack download` 只下载 java-all/python-all/javascript-all 三个语言包，不下载传递依赖；引擎能力检查解析完整闭包，报 `pack codeql/concepts@0.0.34 is not installed` → 全部 codeql job 失败、Gate-Engine codeql 0%。修复：新增 `scripts/codeql-packs-closure.sh`（迭代解析各 qlpack.yml 的 dependencies，缺哪个下哪个直至闭包完整），`Dockerfile.kali-audit` 的 pack 下载步骤后执行；已对运行中容器验证：27 个 pack 全就位，`codeql database analyze --additional-packs` 解析成功。
+  2. **Joern 模板正则坏片段**：registry 框架污点/模板 pattern 含未转义字面括号（如 `FileResponse|open(|File(|sendfile`、`text(|execute(text`），拼进 `(?i).*(?:...)` 后 Java 正则编译抛 `PatternSyntaxException: Unclosed group` → joern job 失败。修复：`audit/engines/templates.go` 新增 `sanitizeRegexFragment`——能整体编译的片段原样保留，不能编译的按顶层 `|` 拆分后逐段 `regexp.QuoteMeta` 重新组合；`joernNameRegex` 的 MatchRegex 分支统一经其清洗；新增 `audit/engines/joern_regex_test.go` 覆盖（坏片段/未闭合 `[`/合法正则/全坏跳过）。
+- 已验证：单测 + `go test ./audit/...`、`./server/`、`./agent/` 全绿；`CGO_ENABLED=0 GOOS=linux GOARCH=amd64 -tags embedui` 交叉编译的二进制已替换进运行中容器并重启；第二轮 3 夹具任务（#10/#11/#12）的 codeql `query compile`/`database analyze` 与 joern query 均在执行，无 capability 错误。
+- 提交：`cb2ca26 fix(engines): sanitize invalid registry regex fragments for Joern; install CodeQL pack closure in image`。
+
 **开放问题**（待用户拍板）：
 1. P1-2（IAST MVP）是否本期启动？还是先完成 P0-1..P0-4（约 2 周）再立项？
 2. 动态验证的默认审批粒度：任务级开关 + 单条确认（推荐），还是全自动跑（不推荐）？
