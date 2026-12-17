@@ -995,6 +995,13 @@ func (w *Worker) recordExternalFindings(ctx context.Context, name string, taskID
 			continue
 		}
 		normalizedPath := audit.NormalizeCodePath(finding.File)
+		if site := auditIntentDeepDiveSite(intent.Payload); site != nil {
+			wantPath := audit.NormalizeCodePath(site.Path)
+			if normalizedPath != wantPath || finding.Line != site.Line {
+				result.Warnings = append(result.Warnings, fmt.Sprintf("跳过未锚定站点深挖的外部 finding %q：必须锚定 %s:%d（实际 %s:%d）", title, wantPath, site.Line, normalizedPath, finding.Line))
+				continue
+			}
+		}
 		evidence := audit.CodeEvidence{
 			Version:    audit.CodeEvidenceVersion,
 			CWEID:      cwe,

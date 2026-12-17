@@ -433,6 +433,45 @@ func TestWorkerExternalRuntimeRecordsCandidateFinding(t *testing.T) {
 	}
 }
 
+func TestWorkerExternalDeepDiveFindingsMustAnchorToSite(t *testing.T) {
+	workspace := t.TempDir()
+	payload := json.RawMessage(`{"audit":{"phase":"S4","deep_dive":true,"site":{"language":"java","cwe":"CWE-502","path":"src/A.java","line":12,"symbol":"getResourceAsStream","sink_key":"k"}}}`)
+	finding := func(file string, line int) ExternalFinding {
+		return ExternalFinding{
+			Title: "unsafe deserialization", CWEID: "CWE-502", Severity: "high",
+			Summary: "resource-name chain", Evidence: "Class.forName path", Symbol: "getResourceAsStream",
+			File: file, Line: line, Confidence: 0.6,
+		}
+	}
+	run := func(t *testing.T, findings []ExternalFinding) int {
+		t.Helper()
+		runtime := &fakeWorkerRuntime{result: WorkerResult{Status: "done", Summary: "deep dive", Findings: findings}}
+		deps := &fakeExternalAuditDeps{}
+		worker := &Worker{
+			externalRuntime: runtime,
+			auditDeps:       deps,
+			auditMode:       true,
+			agentKey:        "code_worker",
+			workDir:         workspace,
+			auditSourceRoot: workspace,
+		}
+		intent := &db.Node{ID: 78, Kind: "intent", Payload: payload}
+		if _, _, err := worker.execute(context.Background(), "work#2", 43, nil, nil, intent, nil, func(db.Activity) {}, nil, nil, "", ""); err != nil {
+			t.Fatalf("execute() error = %v", err)
+		}
+		return len(deps.inputs)
+	}
+
+	// Findings away from the anchored site are dropped for external deep dives.
+	if got := run(t, []ExternalFinding{finding("src/B.java", 12), finding("src/A.java", 99)}); got != 0 {
+		t.Fatalf("mis-anchored external findings were persisted: %d", got)
+	}
+	// The anchored finding passes.
+	if got := run(t, []ExternalFinding{finding("src/A.java", 12)}); got != 1 {
+		t.Fatalf("anchored external finding dropped: %d", got)
+	}
+}
+
 func TestWorkerExternalRuntimeFollowsConfiguredPrivilege(t *testing.T) {
 	for _, tt := range []struct {
 		name       string
