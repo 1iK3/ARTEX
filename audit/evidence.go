@@ -7,6 +7,7 @@ import (
 	"math"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -35,6 +36,16 @@ type CodeEvidence struct {
 	Engines       []EngineEvidence   `json:"engines,omitempty"`
 	Analysis      Analysis           `json:"analysis"`
 	DedupeKey     string             `json:"dedupe_key,omitempty"`
+	SinkSites     []SinkSiteRef      `json:"sink_sites,omitempty"`
+}
+
+// SinkSiteRef records one sink site of a defect group. A defect may span
+// several nearby call sites in the same file; sink_sites[] keeps every site on
+// the surviving finding row so a merged defect is never truncated to one line.
+type SinkSiteRef struct {
+	Path   string `json:"path"`
+	Line   int    `json:"line"`
+	Symbol string `json:"symbol,omitempty"`
 }
 
 // Verification is the result of the confirmation pipeline for one finding.
@@ -297,6 +308,14 @@ func ValidateCodeEvidenceFor(ev CodeEvidence, status string) error {
 			return fmt.Errorf("code evidence: poc.artifact_path: %w", err)
 		}
 	}
+	for i, site := range ev.SinkSites {
+		if _, err := normalizeCodePath(site.Path); err != nil {
+			return fmt.Errorf("code evidence: sink_sites[%d].path: %w", i, err)
+		}
+		if site.Line <= 0 {
+			return fmt.Errorf("code evidence: sink_sites[%d].line must be positive", i)
+		}
+	}
 
 	method := strings.TrimSpace(ev.Verification.Method)
 	if method != "" && !ValidVerificationMethod(method) {
@@ -512,6 +531,16 @@ func MarshalCodeEvidence(ev CodeEvidence) (json.RawMessage, error) {
 		sinkSymbol = ev.Location.Symbol
 	}
 	ev.DedupeKey = DedupeKey(ev.CWEID, ev.Location.Path, ev.Location.Line, sinkSymbol)
+	// Seed sink_sites with the canonical site so every persisted finding carries
+	// its own site even before any defect merge. Supplied sites are normalized,
+	// deduplicated and sorted so merged evidence is stable across report order.
+	if len(ev.SinkSites) == 0 {
+		if sitePath := NormalizeCodePath(ev.Location.Path); sitePath != "" && ev.Location.Line > 0 {
+			ev.SinkSites = []SinkSiteRef{{Path: sitePath, Line: ev.Location.Line, Symbol: dedupeSymbol(sinkSymbol)}}
+		}
+	} else {
+		ev.SinkSites = MergeSinkSites(nil, ev.SinkSites)
+	}
 	raw, err := json.Marshal(ev)
 	if err != nil {
 		return nil, fmt.Errorf("marshal code evidence: %w", err)
@@ -520,4 +549,76 @@ func MarshalCodeEvidence(ev CodeEvidence) (json.RawMessage, error) {
 		return nil, fmt.Errorf("%w: %d bytes > %d", ErrCodeEvidenceTooLarge, len(raw), MaxCodeEvidenceBytes)
 	}
 	return json.RawMessage(raw), nil
+}
+
+// VerificationStrength ranks verification statuses for defect-merge upgrades.
+// A stronger report may upgrade the surviving finding; refuted is weakest so a
+// refuted re-report never downgrades a live finding.
+func VerificationStrength(status string) int {
+	switch status {
+	case VerificationConfirmed:
+		return 4
+	case VerificationCandidate:
+		return 3
+	case VerificationUnverified:
+		return 2
+	case VerificationDesignIntent:
+		return 1
+	default: // refuted or unknown
+		return 0
+	}
+}
+
+// SeverityRank orders severities for defect-merge upgrades.
+func SeverityRank(severity string) int {
+	switch strings.TrimSpace(severity) {
+	case SeverityCritical:
+		return 4
+	case SeverityHigh:
+		return 3
+	case SeverityMedium:
+		return 2
+	case SeverityLow:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// MergeSinkSites unions two sink-site lists, keyed by path|line|symbol, with
+// existing sites winning ties. Paths are canonicalized and the result is
+// sorted by path, line and symbol so merged evidence is order-independent.
+func MergeSinkSites(existing, extra []SinkSiteRef) []SinkSiteRef {
+	seen := make(map[string]struct{}, len(existing)+len(extra))
+	out := make([]SinkSiteRef, 0, len(existing)+len(extra))
+	add := func(sites []SinkSiteRef) {
+		for _, site := range sites {
+			site.Path = NormalizeCodePath(site.Path)
+			key := strings.Join([]string{
+				site.Path,
+				strconv.Itoa(site.Line),
+				strings.TrimSpace(site.Symbol),
+			}, "|")
+			if key == "|0|" {
+				continue
+			}
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			out = append(out, site)
+		}
+	}
+	add(existing)
+	add(extra)
+	slices.SortFunc(out, func(a, b SinkSiteRef) int {
+		if c := strings.Compare(a.Path, b.Path); c != 0 {
+			return c
+		}
+		if a.Line != b.Line {
+			return a.Line - b.Line
+		}
+		return strings.Compare(a.Symbol, b.Symbol)
+	})
+	return out
 }

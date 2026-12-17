@@ -182,14 +182,26 @@ func (s *Server) pgTestCustomTool(w http.ResponseWriter, r *http.Request) {
 
 const settingPythonInterp = "python_interpreter"
 
-// detectPython finds a python interpreter absolute path (python3 preferred).
+// detectPython finds a python interpreter absolute path (python3 preferred),
+// verifying the candidate actually runs. Windows ships a non-functional
+// "python3.exe" app-execution alias under WindowsApps that LookPath resolves
+// but that dies on first exec — a path alone is not proof of a usable
+// interpreter, and seeding one into settings would poison every later run.
 func detectPython() string {
 	for _, c := range []string{"python3", "python"} {
-		if p, err := exec.LookPath(c); err == nil {
+		if p, err := exec.LookPath(c); err == nil && pythonProbeRuns(p) {
 			return p
 		}
 	}
 	return ""
+}
+
+// pythonProbeRuns proves an interpreter path actually starts instead of being
+// a store-alias stub: it runs `<interp> --version` under a short timeout.
+func pythonProbeRuns(interp string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return exec.CommandContext(ctx, interp, "--version").Run() == nil
 }
 
 // pythonInterpreter resolves the interpreter: user-set > stored auto-detect > live

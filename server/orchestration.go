@@ -535,6 +535,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.reseedPlannerPrompt()           // planner 提示词:重写「0 意图」正当理由 + 加量化验收核对(一次性)
 	s.reseedWorkerPrompt()            // worker 提示词:加否定结论证据门槛(一次性)
 	s.seedReporterAgent()             // 预置「报告撰写」agent + 工具绑定 + finding 触发器(一次性)
+	s.seedReporterSecuritySkills()    // reporter 晚于内置 skill 可见性 seed 创建，需单独补绑定
 	s.upgradeReporterTriggerMessage() // 老库补迁移:让 reporter 回传 evidence_version(一次性)
 	s.seedFindingTrafficTools()       // 增加可选证据参数及只读证据工具，保留用户配置
 	s.seedFindingWorkflowTools()
@@ -812,6 +813,27 @@ func (s *Server) seedReporterAgent() {
 		log.Printf("[reporter] 创建触发器失败: %v", err)
 	}
 	log.Printf("[reporter] 已预置「报告撰写」agent + finding 触发器")
+}
+
+func (s *Server) seedReporterSecuritySkills() {
+	const flag = "reporter_security_skill_visibility_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	reporter, err := s.m.pg.GetAgentByKey("reporter")
+	if err != nil || reporter == nil {
+		return
+	}
+	for _, skill := range []string{"pentest-report-generator", "ctf-writeup"} {
+		if _, err := s.m.pg.Exec(`
+INSERT INTO agent_skill_visibility(agent_id, skill_name, enabled)
+VALUES ($1, $2, true)
+ON CONFLICT (agent_id, skill_name) DO NOTHING`, reporter.ID, skill); err != nil {
+			log.Printf("[reporter] 绑定 %s skill 失败: %v", skill, err)
+			return
+		}
+	}
+	_ = s.m.pg.SetSetting(flag, "true")
 }
 
 // seedAutoReportFindingBinding adds "auto" to report_finding's binding ONCE so

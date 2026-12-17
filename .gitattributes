@@ -1,4 +1,6 @@
 *.bat text eol=crlf
 *.sh  text eol=lf
 *.go  text eol=lf
+*.py  text eol=lf
+docker/kali-audit/codex-wrapper text eol=lf
 audit/data/audit-registry.json text eol=lf

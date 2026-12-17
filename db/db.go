@@ -328,8 +328,81 @@ ON CONFLICT DO NOTHING`, r.kind, r.pattern, r.note); err != nil {
 // default — the user turns them on per-agent when needed. scopesentry additionally
 // declares `mcps: ScopeSentry`, which only takes effect once it's made visible and
 // that MCP is enabled/configured.
-var builtinSkillVisibility = map[string][]string{
-	"api-recon": {"auto", "pentest", "worker"},
+var builtinSkillVisibility = buildBuiltinSkillVisibility()
+
+func buildBuiltinSkillVisibility() map[string][]string {
+	planningSkills := []string{
+		"api-recon",
+		"brainstorming",
+		"ctf-methodology",
+		"ctf-super-hub",
+		"pentest-engagement-planner",
+		"pentest-recon-osint",
+		"pentest-web-app-attacker",
+		"pentest-priv-escalation",
+		"progressive-web-clue-chain",
+		"security-agent-landscape",
+		"security-agent-patterns",
+	}
+	workerSkills := append([]string{
+		"api-recon",
+		"progressive-web-clue-chain",
+		"security-agent-patterns",
+		"pentest-recon-osint",
+		"pentest-web-app-attacker",
+		"pentest-priv-escalation",
+		"brainstorming",
+	}, []string{
+		"ctf-ai-ml", "ctf-crypto", "ctf-forensics", "ctf-malware",
+		"ctf-misc", "ctf-osint", "ctf-pwn", "ctf-reverse", "ctf-web",
+		"api-auth-attacks", "api-bola", "api-fuzzing", "api-graphql",
+		"api-testing-checklist",
+		"web-auth-jwt", "web-auth-session-handling", "web-account-takeover",
+		"web-business-logic", "web-command-injection", "web-csrf",
+		"web-deserialization", "web-file-upload", "web-host-header", "web-idor",
+		"web-lfi-path-traversal", "web-open-redirect", "web-open-graph-ssrf",
+		"web-oauth", "web-prototype-pollution", "web-race-conditions",
+		"web-rate-limit-bypass", "web-request-smuggling", "web-sqli",
+		"web-ssrf", "web-ssti", "web-testing-checklist", "web-xss",
+		"web-xxe", "web-websocket",
+	}...)
+	pentestSkills := append(append([]string{}, planningSkills...), workerSkills...)
+	pentestSkills = append(pentestSkills, "ctf-writeup", "pentest-report-generator")
+	pentestSkills = uniqueStrings(pentestSkills)
+
+	out := map[string][]string{}
+	add := func(agentList []string, skills []string) {
+		agentList = uniqueStrings(agentList)
+		for _, skill := range skills {
+			out[skill] = uniqueStrings(append(out[skill], agentList...))
+		}
+	}
+	add([]string{"planner"}, planningSkills)
+	add([]string{"worker"}, workerSkills)
+	add([]string{"pentest"}, pentestSkills)
+	add([]string{"mainagent"}, []string{
+		"ctf-super-hub", "progressive-web-clue-chain",
+		"security-agent-landscape", "security-agent-patterns",
+	})
+	add([]string{"goals"}, []string{"ctf-super-hub", "pentest-engagement-planner"})
+	add([]string{"auto"}, []string{"ctf-super-hub", "security-agent-landscape"})
+	return out
+}
+
+func uniqueStrings(values []string) []string {
+	seen := make(map[string]struct{}, len(values))
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		if value == "" {
+			continue
+		}
+		if _, ok := seen[value]; ok {
+			continue
+		}
+		seen[value] = struct{}{}
+		out = append(out, value)
+	}
+	return out
 }
 
 // seedBuiltinSkillVisibility binds the shipped built-in skills to their default

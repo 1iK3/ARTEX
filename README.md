@@ -474,6 +474,8 @@ ARTEX 内置原生静态代码审计能力：在原有双图/planner/worker 调�
 
 详细安装（CodeGraph/CodeQL/Joern、query packs、本地根目录）、API、阅读方式和当前限制见 [`docs/code-audit-usage.md`](docs/code-audit-usage.md)；Kali 审计镜像的构建、导入导出、Codex/OpenCode worker、sapper-v2 和数据库说明见 [`docs/kali-audit-deployment.md`](docs/kali-audit-deployment.md)；实现进度与下一步规划见 [`docs/superpowers/specs/2026-10-27-artex-code-audit-progress-roadmap.md`](docs/superpowers/specs/2026-10-27-artex-code-audit-progress-roadmap.md)。
 
+内置 `skills/` 提供 54 个 CTF、Web/API 渗透、递进线索链与安全 agent 方法论 Skill，并按 planner / worker / pentest / reporter 阶段默认启用；来源和许可证见 [`skills/THIRD_PARTY_SKILLS.md`](skills/THIRD_PARTY_SKILLS.md)。
+
 > 当前版本为静态审计闭环，多轮聚焦补扫、动态部署/PoC 执行和完整归档支持仍在后续计划中；引擎不可用/不支持的语言会作为覆盖缺口写入报告，不会静默忽略。
 
 ---

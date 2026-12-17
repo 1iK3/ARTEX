@@ -387,3 +387,130 @@ func TestCodeEvidenceMarshal(t *testing.T) {
 		t.Fatalf("oversized evidence error = %v, want ErrCodeEvidenceTooLarge", err)
 	}
 }
+
+func TestMarshalCodeEvidenceSeedsSinkSites(t *testing.T) {
+	ev := validConfirmedEvidence()
+	raw, err := MarshalCodeEvidence(ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got CodeEvidence
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	want := []SinkSiteRef{{Path: "src/UserDao.java", Line: 42, Symbol: "executeQuery"}}
+	if len(got.SinkSites) != 1 || got.SinkSites[0] != want[0] {
+		t.Fatalf("seeded sink_sites = %#v, want %#v", got.SinkSites, want)
+	}
+
+	// Supplied sites are canonicalized (backslashes), deduplicated and sorted.
+	ev.SinkSites = []SinkSiteRef{
+		{Path: `src\UserDao.java`, Line: 44, Symbol: "executeQuery"},
+		{Path: "src/UserDao.java", Line: 42, Symbol: "executeQuery"},
+		{Path: "src/UserDao.java", Line: 42, Symbol: "executeQuery"},
+	}
+	raw, err = MarshalCodeEvidence(ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	want = []SinkSiteRef{
+		{Path: "src/UserDao.java", Line: 42, Symbol: "executeQuery"},
+		{Path: "src/UserDao.java", Line: 44, Symbol: "executeQuery"},
+	}
+	if len(got.SinkSites) != 2 || got.SinkSites[0] != want[0] || got.SinkSites[1] != want[1] {
+		t.Fatalf("normalized sink_sites = %#v, want %#v", got.SinkSites, want)
+	}
+}
+
+func TestMergeSinkSites(t *testing.T) {
+	existing := []SinkSiteRef{{Path: "app.py", Line: 10, Symbol: "open"}}
+	extra := []SinkSiteRef{
+		{Path: "app.py", Line: 11, Symbol: "send_file"},
+		{Path: "app.py", Line: 10, Symbol: "open"},            // duplicate of existing
+		{Path: `sub\other.py`, Line: 3, Symbol: "subprocess"}, // backslash path
+		{Path: "", Line: 0, Symbol: ""},                       // invalid, dropped
+	}
+	got := MergeSinkSites(existing, extra)
+	want := []SinkSiteRef{
+		{Path: "app.py", Line: 10, Symbol: "open"},
+		{Path: "app.py", Line: 11, Symbol: "send_file"},
+		{Path: "sub/other.py", Line: 3, Symbol: "subprocess"},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("MergeSinkSites = %#v, want %#v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("MergeSinkSites[%d] = %#v, want %#v", i, got[i], want[i])
+		}
+	}
+	// Merging in the opposite order yields the identical list.
+	back := MergeSinkSites(extra, existing)
+	if len(back) != len(want) {
+		t.Fatalf("reverse merge = %#v, want %#v", back, want)
+	}
+	for i := range want {
+		if back[i] != want[i] {
+			t.Fatalf("reverse merge[%d] = %#v, want %#v", i, back[i], want[i])
+		}
+	}
+}
+
+func TestVerificationStrengthAndSeverityRank(t *testing.T) {
+	order := []struct {
+		status   string
+		strength int
+	}{
+		{VerificationConfirmed, 4},
+		{VerificationCandidate, 3},
+		{VerificationUnverified, 2},
+		{VerificationDesignIntent, 1},
+		{VerificationRefuted, 0},
+		{"bogus", 0},
+	}
+	for _, tc := range order {
+		if got := VerificationStrength(tc.status); got != tc.strength {
+			t.Fatalf("VerificationStrength(%q) = %d, want %d", tc.status, got, tc.strength)
+		}
+	}
+	sevOrder := []struct {
+		severity string
+		rank     int
+	}{
+		{SeverityCritical, 4},
+		{SeverityHigh, 3},
+		{SeverityMedium, 2},
+		{SeverityLow, 1},
+		{"", 0},
+	}
+	for _, tc := range sevOrder {
+		if got := SeverityRank(tc.severity); got != tc.rank {
+			t.Fatalf("SeverityRank(%q) = %d, want %d", tc.severity, got, tc.rank)
+		}
+	}
+}
+
+func TestCodeEvidenceSinkSitesValidation(t *testing.T) {
+	ev := validConfirmedEvidence()
+	ev.SinkSites = []SinkSiteRef{{Path: "src/UserDao.java", Line: 42, Symbol: "executeQuery"}}
+	if err := ValidateCodeEvidence(ev); err != nil {
+		t.Fatalf("valid sink_sites rejected: %v", err)
+	}
+	bad := []struct {
+		name string
+		site SinkSiteRef
+		want string
+	}{
+		{"absolute path", SinkSiteRef{Path: "/abs/UserDao.java", Line: 42}, "sink_sites[0].path"},
+		{"zero line", SinkSiteRef{Path: "src/UserDao.java", Line: 0}, "sink_sites[0].line"},
+	}
+	for _, tc := range bad {
+		ev.SinkSites = []SinkSiteRef{tc.site}
+		if err := ValidateCodeEvidence(ev); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s: error = %v, want containing %q", tc.name, err, tc.want)
+		}
+	}
+}

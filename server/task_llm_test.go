@@ -55,10 +55,7 @@ func TestAuditWorkerConfigFromPentestTask(t *testing.T) {
 }
 
 func TestAgentsForTaskUsesExternalWorkerRuntime(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	m := newManagerForTest(t)
 	s := &Server{
 		m:           m,
 		engine:      NewEngine(m),

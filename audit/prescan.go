@@ -34,6 +34,16 @@ type SinkSite struct {
 	Symbol   string `json:"symbol"`
 	SinkKey  string `json:"sink_key"`
 	Line     int    `json:"line"`
+	// PatternID is set when the site was emitted by a deterministic pattern
+	// check (e.g. prototype-pollution for..in merges) rather than a symbol
+	// table hit. Such sites are hypotheses: workers must re-verify them
+	// explicitly, they are never treated as confirmed by the pattern alone.
+	PatternID string `json:"pattern_id,omitempty"`
+	// Receiver is the best-effort receiver expression of the call (e.g.
+	// "Class" for Class.forName, "getClass" for getClass().getResourceAsStream).
+	// It is empty when the call is not receiver-qualified on the same line. It
+	// helps site deep dives rank resource-loading/class-resolution entry points.
+	Receiver string `json:"receiver,omitempty"`
 }
 
 // SinkKeyFor returns the stable identity of a sink site. Prescan and engine
@@ -70,6 +80,11 @@ const (
 	prescanMinSymbolLength       = 4
 	prescanMaxLineBytes          = 1 << 20
 	prescanBinaryProbeBytes      = 8 << 10
+	// patternMaxFileBytes caps the second (pattern) pass over a source file.
+	// Files beyond this size keep their symbol-table scanning but skip the
+	// pattern pass, which is a supplementary heuristic.
+	patternMaxFileBytes  = 4 << 20
+	patternDefaultWindow = 40
 )
 
 var (
@@ -128,13 +143,23 @@ func Prescan(root string, profile Profile, plan Plan, reg Registry, limits Presc
 	}
 	result.Stats.TruncatedCWEs = truncated
 	result.Stats.SkippedSymbols = skipped
-	if len(matchers) == 0 {
+
+	patternChecks, err := buildPrescanPatternChecks(plan, reg)
+	if err != nil {
+		return PrescanResult{}, err
+	}
+
+	if len(matchers) == 0 && len(patternChecks) == 0 {
 		return result, nil
 	}
 
 	byLanguage := make(map[string][]prescanMatcher)
 	for _, matcher := range matchers {
 		byLanguage[matcher.language] = append(byLanguage[matcher.language], matcher)
+	}
+	byPatternLanguage := make(map[string][]prescanPatternCheck)
+	for language, checks := range patternChecks {
+		byPatternLanguage[language] = append([]prescanPatternCheck(nil), checks...)
 	}
 
 	seenSites := make(map[string]struct{})
@@ -145,7 +170,8 @@ func Prescan(root string, profile Profile, plan Plan, reg Registry, limits Presc
 	err = walkSourceTree(root, limits.IncludeTests, limits.IncludeVendor, func(path, relSlash string) error {
 		language := languageForFile(relSlash)
 		languageMatchers := byLanguage[language]
-		if len(languageMatchers) == 0 {
+		languagePatternChecks := byPatternLanguage[language]
+		if len(languageMatchers) == 0 && len(languagePatternChecks) == 0 {
 			return nil
 		}
 		if isMinifiedPath(relSlash) {
@@ -166,7 +192,15 @@ func Prescan(root string, profile Profile, plan Plan, reg Registry, limits Presc
 			result.Stats.SkippedLargeFiles++
 			return nil
 		}
-		return scanSourceFile(path, relSlash, languageMatchers, maxSites, seenSites, siteCounts, siteCapSeen, &result.Sites, &result.Stats)
+		if len(languageMatchers) > 0 {
+			if err := scanSourceFile(path, relSlash, languageMatchers, maxSites, seenSites, siteCounts, siteCapSeen, &result.Sites, &result.Stats); err != nil {
+				return err
+			}
+		}
+		if len(languagePatternChecks) > 0 {
+			return scanPatternChecks(path, relSlash, languagePatternChecks, maxSites, seenSites, siteCounts, siteCapSeen, &result.Sites)
+		}
+		return nil
 	})
 	if err != nil {
 		return PrescanResult{}, err
@@ -203,25 +237,7 @@ func PrescanSites(root string, profile Profile, plan Plan, reg Registry, limits 
 }
 
 func buildPrescanMatchers(plan Plan, reg Registry) ([]prescanMatcher, []string, int, error) {
-	planned := make(map[string]map[string]struct{})
-	for rawLanguage, cwes := range plan.PlannedCWEs {
-		language := NormalizeLanguage(rawLanguage)
-		if language == "" {
-			language = strings.ToLower(strings.TrimSpace(rawLanguage))
-		}
-		if language == "" {
-			continue
-		}
-		if planned[language] == nil {
-			planned[language] = make(map[string]struct{})
-		}
-		for _, rawCWE := range cwes {
-			cwe := strings.ToUpper(strings.TrimSpace(rawCWE))
-			if cweIDPattern.MatchString(cwe) {
-				planned[language][cwe] = struct{}{}
-			}
-		}
-	}
+	planned := plannedCWEs(plan)
 
 	languages := make([]string, 0, len(planned))
 	for language := range planned {
@@ -387,12 +403,12 @@ func scanPrescanLine(line string, lineNumber int, relSlash string, matchers []pr
 			siteCapSeen[countKey] = struct{}{}
 			continue
 		}
-		matches := matcher.regex.FindAllStringSubmatch(line, -1)
+		matches := matcher.regex.FindAllStringSubmatchIndex(line, -1)
 		for _, match := range matches {
-			if len(match) < 2 {
+			if len(match) < 4 {
 				continue
 			}
-			symbol := match[1]
+			symbol := line[match[2]:match[3]]
 			dedupeKey := matcher.cwe + "\x00" + relSlash + "\x00" + strconv.Itoa(lineNumber) + "\x00" + symbol
 			if _, exists := seenSites[dedupeKey]; exists {
 				continue
@@ -405,6 +421,7 @@ func scanPrescanLine(line string, lineNumber int, relSlash string, matchers []pr
 				Symbol:   symbol,
 				Line:     lineNumber,
 				SinkKey:  SinkKeyFor(matcher.language, matcher.cwe, relSlash, lineNumber, symbol),
+				Receiver: receiverForLine(line, match[0]),
 			}
 			*sites = append(*sites, site)
 			siteCounts[countKey]++

@@ -154,6 +154,13 @@ const codeWorkerPromptSeed = `你是代码审计系统的**执行者（code_work
 7. **S4 必须提交覆盖回执**：每个分配到的 sink/模块都要在 audit_intent_complete 中给出 scanned/candidate/benign/exempt/missed；candidate 必须带本意图刚产生的 finding_id；exempt 必须写 reason。S5/S8 用 update_finding_verification 写回结论。完成后调用 audit_intent_complete 结束意图（S5/S8 可为空覆盖回执）。
 8. 最后用一两句话说明本意图完成了什么、提交了哪些 finding/覆盖回执。
 
+━━ CWE-1321 原型污染复核清单（仅当意图覆盖该 CWE 时启用）━━
+- **污染可达即 confirmed**：不要以「__proto__ 不可枚举」等直觉理由反驳原型污染——JSON.parse/Object.assign/querystring 解析出的 __proto__ 是**自有可枚举键**，for..in 递归合并（deepMerge/lodash.merge 旧版/setValueByPath）即可达，改写 Object.prototype 即确认。
+- **source 核查**：确认输入确实经 JSON.parse / Object.assign / querystring / multipart 等会产出自有 __proto__ 键的解析路径；若只来自字面量或白名单字段，降级为 candidate。
+- **sink 核查**：确认存在 for..in 递归写入或等价 setValueByPath 路径，且无 key === "__proto__"（或 constructor/prototype）过滤；有过滤则标 benign 并给出过滤行证据。
+- **反驳门槛**：必须给出「键不可枚举 / 来源已过滤 / 无递归写入」**至少一项的代码证据**（文件:行 + 源码），否则只能标 candidate，不得 refuted。
+- **impact 区分**：判定是原型被污染（写 Object.prototype）还是仅污染普通对象；污染可达即 confirmed，影响面写入 impact（RCE/DoS/逻辑绕过）。
+
 当前时间：{{.Now}}
 工作目录：{{.DataDir}}`
 

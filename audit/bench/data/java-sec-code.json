@@ -1,0 +1,281 @@
+{
+  "name": "java-sec-code",
+  "repo": "https://github.com/JoyChou93/java-sec-code",
+  "language": "java",
+  "note": "Java 漏洞靶场 — 期望清单基于真实审计输出校准(2026-08-12 首轮):补充 XXE/HttpUtils/Rce-JS 引擎等真实漏洞点,JWT 定位到 util/JwtUtils.java",
+  "expected": [
+    {
+      "file": "src/main/java/org/joychou/controller/Rce.java",
+      "cwe": "CWE-78",
+      "title": "Runtime.exec 命令注入"
+    },
+    {
+      "file": "src/main/java/org/joychou/controller/Rce.java",
+      "cwe": "CWE-94",
+      "cweAliases": [
+        "CWE-502"
+      ],
+      "title": "JS 引擎/YAML/Groovy 代码注入"
+    },
+    {
+      "file": "src/main/java/org/joychou/controller/CommandInject.java",
+      "cwe": "CWE-78",
+      "title": "命令注入"
+    },
+    {
+      "file": "src/main/java/org/joychou/controller/SQLI.java",
+      "cwe": "CWE-89",
+      "title": "SQL 注入(拼接)"
+    },
+    {
+      "file": "src/main/java/org/joychou/controller/Jdbc.java",
+      "cwe": "CWE-89",
+      "cweAliases": [
+        "CWE-918"
+      ],
+      "title": "JDBC URL 可控"
+    },
+    {
+      "file": "src/main/java/org/joychou/controller/Fastjson.java",
+      "cwe": "CWE-502",
+      "title": "fastjson 反序列化"
+    },
+    {
+      "file": "src/main/java/org/joychou/controller/Deserialize.java",
+      "cwe": "CWE-502",
+      "title": "反序列化"
+    },
+    {
+      "file": "src/main/java/org/joychou/controller/SSRF.java",
+      "cwe": "CWE-918",
+      "title": "SSRF URL 可控"
+    },
+    {
+      "file": "src/main/java/org/joychou/util/HttpUtils.java",
+      "cwe": "CWE-918",
+      "title": "SSRF(OkHttp/Jsoup/HttpClient)"
+    },
+    {
+      "file": "src/main/java/org/joychou/controller/XSS.java",
+      "cwe": "CWE-79",
+      "title": "XSS"
+    },
+    {
+      "file": "src/main/java/org/joychou/controller/XXE.java",
+      "cwe": "CWE-611",
+      "title": "XXE(SAXReader/DocumentBuilder 等)"
+    },
+    {
+      "file": "src/main/java/org/joychou/controller/PathTraversal.java",
+      "cwe": "CWE-22",
+      "title": "路径穿越"
+    },
+    {
+      "file": "src/main/java/org/joychou/controller/SpEL.java",
+      "cwe": "CWE-94",
+      "cweAliases": [
+        "CWE-917"
+      ],
+      "title": "SpEL 表达式注入"
+    },
+    {
+      "file": "src/main/java/org/joychou/controller/SSTI.java",
+      "cwe": "CWE-94",
+      "cweAliases": [
+        "CWE-917"
+      ],
+      "title": "模板注入"
+    },
+    {
+      "file": "src/main/java/org/joychou/controller/Shiro.java",
+      "cwe": "CWE-502",
+      "title": "Shiro 反序列化"
+    },
+    {
+      "file": "src/main/java/org/joychou/controller/FileUpload.java",
+      "cwe": "CWE-434",
+      "cweAliases": [
+        "CWE-22"
+      ],
+      "title": "任意文件上传"
+    },
+    {
+      "file": "src/main/java/org/joychou/util/JwtUtils.java",
+      "cwe": "CWE-347",
+      "cweAliases": [
+        "CWE-798",
+        "CWE-327",
+        "CWE-330"
+      ],
+      "title": "JWT 弱密钥校验"
+    },
+    {
+      "file": "src/main/java/org/joychou/controller/XStreamRce.java",
+      "cwe": "CWE-502",
+      "cweAliases": [
+        "CWE-94"
+      ],
+      "title": "XStream AnyTypePermission.ANY 反序列化"
+    },
+    {
+      "file": "src/main/java/org/joychou/controller/othervulns/xlsxStreamerXXE.java",
+      "cwe": "CWE-611",
+      "title": "XXE(xlsx-streamer)"
+    },
+    {
+      "file": "src/main/java/org/joychou/controller/othervulns/ooxmlXXE.java",
+      "cwe": "CWE-611",
+      "cweAliases": [
+        "CWE-770"
+      ],
+      "title": "XXE(Apache POI OOXML)",
+      "sites": [
+        {
+          "symbol": "OPCPackage.open",
+          "file": "src/main/java/org/joychou/controller/othervulns/ooxmlXXE.java",
+          "line": 46,
+          "receiver": "OPCPackage"
+        }
+      ]
+    },
+    {
+      "file": "src/main/java/org/joychou/controller/GetRequestURI.java",
+      "cwe": "CWE-287",
+      "cweAliases": [
+        "CWE-269",
+        "CWE-863",
+        "CWE-346",
+        "CWE-20"
+      ],
+      "title": "getRequestURI 认证绕过"
+    },
+    {
+      "file": "src/main/java/org/joychou/config/Object2Jsonp.java",
+      "cwe": "CWE-79",
+      "title": "JSONP 反射 XSS"
+    },
+    {
+      "file": "src/main/java/org/joychou/config/CsrfTokenBean.java",
+      "cwe": "CWE-352",
+      "title": "CSRF Token httpOnly=false",
+      "sites": [
+        {
+          "symbol": "CookieCsrfTokenRepository.withHttpOnlyFalse",
+          "file": "src/main/java/org/joychou/config/CsrfTokenBean.java",
+          "line": 16,
+          "receiver": "CookieCsrfTokenRepository"
+        }
+      ]
+    },
+    {
+      "file": "src/main/java/org/joychou/controller/QLExpress.java",
+      "cwe": "CWE-94",
+      "cweAliases": [
+        "CWE-917"
+      ],
+      "title": "QLExpress 表达式注入"
+    },
+    {
+      "file": "src/main/java/org/joychou/controller/ClassDataLoader.java",
+      "cwe": "CWE-470",
+      "cweAliases": [
+        "CWE-502",
+        "CWE-94"
+      ],
+      "title": "defineClass 反射类加载 RCE"
+    },
+    {
+      "file": "src/main/java/org/joychou/mapper/UserMapper.java",
+      "cwe": "CWE-89",
+      "title": "MyBatis ${} SQL 注入"
+    },
+    {
+      "file": "src/main/java/org/joychou/controller/URLRedirect.java",
+      "cwe": "CWE-601",
+      "title": "开放重定向"
+    },
+    {
+      "file": "src/main/java/org/joychou/controller/URLWhiteList.java",
+      "cwe": "CWE-601",
+      "cweAliases": [
+        "CWE-939"
+      ],
+      "title": "开放重定向(弱白名单)"
+    },
+    {
+      "file": "src/main/resources/mapper/UserMapper.xml",
+      "cwe": "CWE-89",
+      "title": "MyBatis XML ${} SQL 注入"
+    },
+    {
+      "file": "src/main/java/org/joychou/controller/Jsonp.java",
+      "cwe": "CWE-79",
+      "cweAliases": [
+        "CWE-352"
+      ],
+      "title": "JSONP XSS"
+    },
+    {
+      "file": "src/main/java/org/joychou/impl/HttpServiceImpl.java",
+      "cwe": "CWE-918",
+      "title": "SSRF(RestTemplate)"
+    },
+    {
+      "file": "src/main/java/org/joychou/security/AntObjectInputStream.java",
+      "cwe": "CWE-470",
+      "cweAliases": [
+        "CWE-693"
+      ],
+      "title": "反序列化过滤器绕过",
+      "sites": [
+        {
+          "symbol": "resolveClass",
+          "file": "src/main/java/org/joychou/security/AntObjectInputStream.java",
+          "line": 31,
+          "receiver": "this"
+        }
+      ]
+    },
+    {
+      "file": "src/main/java/org/joychou/controller/WebSockets.java",
+      "cwe": "CWE-470",
+      "title": "动态 WebSocket 端点注册 RCE",
+      "sites": [
+        {
+          "symbol": "addEndpoint",
+          "file": "src/main/java/org/joychou/controller/WebSockets.java",
+          "line": 38,
+          "receiver": "wsc"
+        }
+      ]
+    },
+    {
+      "file": "src/main/java/org/joychou/security/WebSecurityConfig.java",
+      "cwe": "CWE-798",
+      "title": "硬编码凭据(joychou/joychou123)"
+    },
+    {
+      "file": "src/main/java/org/joychou/security/WebSecurityConfig.java",
+      "cwe": "CWE-352",
+      "title": "CSRF 默认关闭(csrfEnabled=false)"
+    },
+    {
+      "file": "src/main/java/org/joychou/controller/SQLI.java",
+      "cwe": "CWE-639",
+      "title": "IDOR(按 id 查询无归属校验)"
+    },
+    {
+      "file": "src/main/java/org/joychou/controller/Cors.java",
+      "cwe": "CWE-942",
+      "title": "CORS Origin 反射带凭据",
+      "sites": [
+        {
+          "symbol": "setHeader",
+          "file": "src/main/java/org/joychou/controller/Cors.java",
+          "line": 28,
+          "receiver": "response"
+        }
+      ]
+    }
+  ]
+}

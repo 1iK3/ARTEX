@@ -125,6 +125,10 @@ type ToolSet struct {
 	auditSourceRoot string
 	// auditFallback advertises code_search/code_read even when CodeGraph exists.
 	auditFallback bool
+	// auditIntentSite is the anchored sink site when the worker's claimed intent
+	// is a site deep dive (audit.deep_dive). report_code_finding then requires
+	// code_evidence.location to land exactly on this path:line.
+	auditIntentSite *audit.SinkSite
 }
 
 // SetNotifyGoal wires the goal-add trigger callback (see ToolSet.notifyGoal). Set only
@@ -162,6 +166,10 @@ func (t *ToolSet) SetAuditSourceRoot(root string) { t.auditSourceRoot = root }
 
 // SetAuditFallback enables code_search/code_read even when CodeGraph is present.
 func (t *ToolSet) SetAuditFallback(enabled bool) { t.auditFallback = enabled }
+
+// SetAuditIntentAnchor anchors write tools to the site of a staged deep-dive
+// intent. nil clears the anchor (normal batch intents).
+func (t *ToolSet) SetAuditIntentAnchor(site *audit.SinkSite) { t.auditIntentSite = site }
 
 // EnrichTrigger is the enrichment engine seen from the tool layer (see package
 // enrich). Kept as an interface here to avoid coupling agent → enrich.
@@ -1079,6 +1087,117 @@ type intentItem struct {
 	Audit *auditIntentSpec `json:"audit,omitempty"`
 }
 
+func normalizedIntentText(text string) string {
+	return strings.ToLower(strings.Join(strings.Fields(text), " "))
+}
+
+func intentTokenSimilarity(a, b string) float64 {
+	as := strings.Fields(normalizedIntentText(a))
+	bs := strings.Fields(normalizedIntentText(b))
+	if len(as) == 0 || len(bs) == 0 {
+		return 0
+	}
+	setA := make(map[string]struct{}, len(as))
+	for _, token := range as {
+		setA[token] = struct{}{}
+	}
+	intersection := 0
+	seenB := make(map[string]struct{}, len(bs))
+	for _, token := range bs {
+		if _, ok := seenB[token]; ok {
+			continue
+		}
+		seenB[token] = struct{}{}
+		if _, ok := setA[token]; ok {
+			intersection++
+		}
+	}
+	union := len(setA) + len(seenB) - intersection
+	if union == 0 {
+		return 0
+	}
+	return float64(intersection) / float64(union)
+}
+
+func sameInt64Set(a, b []int64) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	counts := make(map[int64]int, len(a))
+	for _, value := range a {
+		counts[value]++
+	}
+	for _, value := range b {
+		counts[value]--
+		if counts[value] < 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func intentAssetSet(node *db.Node) []int64 {
+	if node == nil {
+		return nil
+	}
+	var payload struct {
+		AssetIDs []int64 `json:"asset_ids"`
+	}
+	if err := json.Unmarshal(node.Payload, &payload); err != nil {
+		return nil
+	}
+	return payload.AssetIDs
+}
+
+func dedupeIntentSummary(node *db.Node) string {
+	if node == nil {
+		return ""
+	}
+	var payload struct {
+		Summary string `json:"summary"`
+	}
+	if err := json.Unmarshal(node.Payload, &payload); err != nil {
+		return ""
+	}
+	return payload.Summary
+}
+
+// rejectDuplicatePentestIntent blocks the two common loop patterns that prompt
+// instructions alone cannot reliably prevent: re-creating an active intent after
+// rewording it, and re-creating the exact same concluded intent instead of
+// deriving a new step from its trace. Distinct continuation and chain summaries
+// remain allowed.
+func (t *ToolSet) rejectDuplicatePentestIntent(it intentItem, anchors []int64) error {
+	if t == nil || t.ts == nil || t.auditMode {
+		return nil
+	}
+	existing, err := t.ts.ListByKind(db.KindIntent, 1000)
+	if err != nil {
+		return nil // duplicate detection is best-effort; never block planning on a read failure
+	}
+	newSummary := normalizedIntentText(it.Summary)
+	for _, node := range existing {
+		oldSummary := normalizedIntentText(dedupeIntentSummary(node))
+		if oldSummary == "" {
+			continue
+		}
+		sameAnchors := sameInt64Set(anchors, intentAssetSet(node))
+		active := node.State == "open" || node.State == "running"
+		sameText := oldSummary == newSummary && sameAnchors
+		similar := sameAnchors && intentTokenSimilarity(oldSummary, newSummary) >= 0.60
+		if !(sameText || (active && similar)) {
+			continue
+		}
+		switch node.State {
+		case "open", "running":
+			return fmt.Errorf("拒绝创建重复意图：#%d 已在 %s 状态覆盖同一方向。请先等待其完成，或改派一条不同目标/不同输入/不同工具/不同权限边界的新意图", node.ID, node.State)
+		case "done", "blocked", "exhausted":
+			return fmt.Errorf("拒绝原样重派已结束意图 #%d（state=%s）。请先用 get_worker_trace/get_worker_output 复盘实际进度，再创建下一条【不同】的续跑、复核或组合利用意图", node.ID, node.State)
+		}
+	}
+	return nil
+}
+
 // addOneIntent 创建一条意图节点并连上游血缘，返回 id。
 // 约束：意图只能锚在已确认知识上——每个 parent_id 必须是已存在的 fact/finding
 // 节点（不能挂在别的意图/目标/提示上）。顶层全新方向留空 parent_ids，兜底连 origin fact。
@@ -1103,6 +1222,9 @@ func (t *ToolSet) addOneIntent(ctx context.Context, it intentItem) (int64, error
 		priority = 5
 	}
 	anchors := pidList(it.AssetIDs)
+	if err := t.rejectDuplicatePentestIntent(it, anchors); err != nil {
+		return 0, err
+	}
 	// 资产拦截：意图绑定的资产若命中系统资产拦截规则，则禁止下发该意图。
 	if t.as != nil && len(anchors) > 0 {
 		hits, err := t.as.CheckAssetsIntercept(t.taskID, anchors)

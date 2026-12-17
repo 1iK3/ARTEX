@@ -1417,6 +1417,12 @@ CREATE INDEX IF NOT EXISTS idx_findings_cwe
 CREATE INDEX IF NOT EXISTS idx_findings_verification
   ON findings(task_id, verification);
 
+-- 缺陷分组：同一 CWE+文件内邻近站点（行距≤32）的重复报告合并为一行，
+-- defect_group 保留簇的稳定标识（首个站点行号），供报告聚合与后续人工拆组。
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS defect_group TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_findings_defect_group
+  ON findings(task_id, defect_group) WHERE defect_group <> '';
+
 CREATE TABLE IF NOT EXISTS audit_sessions (
   id BIGSERIAL PRIMARY KEY,
   task_id BIGINT NOT NULL UNIQUE REFERENCES tasks(id) ON DELETE CASCADE,

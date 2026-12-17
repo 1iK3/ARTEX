@@ -65,6 +65,9 @@ type CoverageRow struct {
 	Reason   string `json:"reason,omitempty"`
 	Line     int    `json:"line,omitempty"`
 	Engine   string `json:"engine,omitempty"`
+	// Receiver is the sink call receiver recorded at prescan time (e.g. "Class"
+	// for Class.forName). Optional; used by site deep dives for ranking.
+	Receiver string `json:"receiver,omitempty"`
 }
 
 // CoverageCounts is the denominator/coverage ledger for one audit round.

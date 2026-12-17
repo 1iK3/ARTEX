@@ -339,6 +339,12 @@ func TestRegistryRepresentativeEntries(t *testing.T) {
 	if !slices.Contains(sqlRule.Languages, "nodejs") {
 		t.Fatalf("Odin CWE-89 languages = %v, want nodejs", sqlRule.Languages)
 	}
+	if sqlRule.SourceFile == "" {
+		t.Fatalf("Odin rule is missing sourceFile: %+v", *sqlRule)
+	}
+	if _, ok := sqlRule.LanguagePatterns["nodejs"]; !ok {
+		t.Fatalf("Odin CWE-89 languagePatterns has no nodejs entry: %+v", sqlRule.LanguagePatterns)
+	}
 }
 
 func TestTaintContract(t *testing.T) {

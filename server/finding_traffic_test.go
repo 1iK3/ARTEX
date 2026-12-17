@@ -22,15 +22,12 @@ import (
 
 func trafficEvidenceServer(t *testing.T) (*Server, *db.RecordedFinding, func(string, string, string) *httptest.ResponseRecorder) {
 	t.Helper()
-	m, err := NewManager(t.TempDir(), "")
+	m := newManagerForTest(t)
+	tr, err := traffic.Open(filepath.Join(m.dir, "traffic"), ":0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { m.Close() })
-	m.traffic, err = traffic.Open(filepath.Join(m.dir, "traffic"), ":0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	m.traffic = tr
 	task, err := m.CreateTask("traffic evidence API", "local evidence", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)

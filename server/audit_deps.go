@@ -478,7 +478,24 @@ func auditCoverageRow(row db.AuditCoverage) audit.CoverageRow {
 		Kind: row.Kind, Language: row.Language, CWE: row.CWE, Module: row.Module,
 		Path: row.Path, Symbol: row.Symbol, SinkKey: row.SinkKey, Status: row.Status,
 		Reason: row.Reason, Line: row.Line, Engine: row.Engine,
+		Receiver: auditCoverageReceiver(row),
 	}
+}
+
+// auditCoverageReceiver reads the prescan receiver carried in the coverage
+// row's evidence JSON. The additive schema stores it there instead of adding a
+// dedicated column: only site deep dives consume it.
+func auditCoverageReceiver(row db.AuditCoverage) string {
+	if len(row.Evidence) == 0 {
+		return ""
+	}
+	var evidence struct {
+		Receiver string `json:"receiver"`
+	}
+	if err := json.Unmarshal(row.Evidence, &evidence); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(evidence.Receiver)
 }
 
 // ClaimAuditCoverage assigns unowned coverage rows to a newly created planner

@@ -492,6 +492,14 @@ func (t *ToolSet) auditReportCodeFinding() actool.CoreTool {
 			if ev.POC != nil && ev.POC.ArtifactPath != "" {
 				ev.POC.ArtifactPath = audit.NormalizeCodePath(ev.POC.ArtifactPath)
 			}
+			if t.auditIntentSite != nil {
+				wantPath := audit.NormalizeCodePath(t.auditIntentSite.Path)
+				if ev.Location.Path != wantPath || ev.Location.Line != t.auditIntentSite.Line {
+					return actool.Errorf(fmt.Sprintf(
+						"report_code_finding: 站点深挖 finding 必须锚定意图站点 %s:%d（当前 %s:%d）。请核对 code_evidence.location；若实际发现不在该站点，请提交 benign/missed 覆盖回执而不是上报。",
+						wantPath, t.auditIntentSite.Line, ev.Location.Path, ev.Location.Line)), nil
+				}
+			}
 			raw, err := audit.MarshalCodeEvidence(ev)
 			if err != nil {
 				return actool.Errorf("report_code_finding: " + err.Error()), nil

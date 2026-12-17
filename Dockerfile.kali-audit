@@ -26,6 +26,7 @@ FROM kalilinux/kali-rolling:latest
 ARG NPM_REGISTRY=https://registry.npmmirror.com
 ARG CODEQL_VERSION=2.27.3
 ARG JOERN_VERSION=4.0.535
+ARG CODEGRAPH_VERSION=1.6.7
 ARG CODEX_CLI_VERSION=0.166.0
 ARG OPENCODE_CLI_VERSION=1.19.5
 ARG CLAUDE_CODE_CLI_VERSION=2.1.317
@@ -65,12 +66,13 @@ RUN printf '%s\n' \
     && apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl wget git jq unzip ripgrep vim \
       dnsutils iputils-ping netcat-openbsd nmap sqlmap gobuster ffuf \
+      wordlists hydra john hashcat dirsearch \
       python3 python3-pip build-essential \
       postgresql postgresql-client openjdk-21-jdk-headless \
       nodejs npm tini \
     && rm -rf /var/lib/apt/lists/*
 
-RUN npm install -g @colbymchenry/codegraph@latest \
+RUN npm install -g @colbymchenry/codegraph@${CODEGRAPH_VERSION} \
     && codegraph --version
 
 RUN npm install -g \
@@ -122,7 +124,8 @@ WORKDIR /app
 COPY docker/kali-audit/sapper-v2 /opt/sapper
 COPY docker/kali-audit/codex-wrapper /usr/local/bin/codex-wrapper
 COPY db/schema.sql /tmp/artex-schema.sql
-RUN chmod +x /opt/sapper/lib/sapper.py /usr/local/bin/codex-wrapper \
+RUN sed -i 's/\r$//' /opt/sapper/lib/sapper.py /usr/local/bin/codex-wrapper \
+    && chmod +x /opt/sapper/lib/sapper.py /usr/local/bin/codex-wrapper \
     && ln -sf /opt/sapper/lib/sapper.py /usr/local/bin/sapper \
     && mkdir -p /root/.claude/skills /workspaces \
     && ln -sfn /opt/sapper/skill /root/.claude/skills/sapper-setup \
@@ -149,13 +152,13 @@ COPY docker/kali-audit/entrypoint.sh /app/entrypoint.sh
 COPY config.kali-audit.json /app/config.json
 COPY skills/ /app/skills/
 RUN git init /tmp/ctf-super-hub \
-    && git -C /tmp/ctf-super-hub remote add origin "$CTF_SUPER_HUB_REPO" \
+    && git -C /tmp/ctf-super-hub remote add origin "$GITHUB_PROXY$CTF_SUPER_HUB_REPO" \
     && git -C /tmp/ctf-super-hub fetch --depth 1 origin "$CTF_SUPER_HUB_REF" \
     && git -C /tmp/ctf-super-hub checkout --detach FETCH_HEAD \
     && rm -rf /tmp/ctf-super-hub/.git \
     && mv /tmp/ctf-super-hub /opt/ctf-super-hub \
     && git init /tmp/ctf-skills \
-    && git -C /tmp/ctf-skills remote add origin "$CTF_SKILLS_REPO" \
+    && git -C /tmp/ctf-skills remote add origin "$GITHUB_PROXY$CTF_SKILLS_REPO" \
     && git -C /tmp/ctf-skills fetch --depth 1 origin "$CTF_SKILLS_REF" \
     && git -C /tmp/ctf-skills checkout --detach FETCH_HEAD \
     && rm -rf /tmp/ctf-skills/.git \
@@ -163,7 +166,8 @@ RUN git init /tmp/ctf-super-hub \
     && mkdir -p /root/.agents/skills \
     && cp -R /opt/ctf-skills/ctf-* /opt/ctf-skills/solve-challenge /root/.agents/skills/
 
-RUN chmod +x /app/artex /app/start.sh /app/entrypoint.sh \
+RUN sed -i 's/\r$//' /app/entrypoint.sh \
+    && chmod +x /app/artex /app/start.sh /app/entrypoint.sh \
     && mkdir -p /app/data /workspaces /var/log/postgresql /var/run/postgresql \
     && rm -rf /root/.codex /root/.config/opencode /root/.local/share/opencode \
     && chown -R postgres:postgres /var/log/postgresql /var/run/postgresql

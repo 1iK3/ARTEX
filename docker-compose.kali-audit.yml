@@ -1,6 +1,6 @@
 services:
   artex-kali-audit:
-    image: artex-kali-audit:feat-code-audit-v3
+    image: artex-kali-audit:feat-code-audit-v4
     build:
       context: .
       dockerfile: Dockerfile.kali-audit

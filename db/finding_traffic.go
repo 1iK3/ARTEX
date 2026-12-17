@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,6 +27,11 @@ var (
 // This lock covers the evidence filesystem as well as its SQL references. All
 // processes sharing the database use it, including readers, exports and GC.
 const findingEvidenceLockKey int64 = 7337741004
+
+// MaxDefectMergeLineSpan is the line-distance threshold within which two
+// code-audit findings with the same CWE and file are treated as the same
+// defect and merged into one finding row carrying all sink sites.
+const MaxDefectMergeLineSpan = 32
 
 func (d *DB) WithEvidenceTx(ctx context.Context, fn func(*sql.Tx) error) error {
 	tx, err := d.BeginTx(ctx, nil)
@@ -374,6 +380,220 @@ type CodeFindingInput struct {
 	AssetIDs                                          []int64
 }
 
+// defectCandidate is one existing finding that may absorb a new report of the
+// same defect (same CWE + same normalized file path).
+type defectCandidate struct {
+	id   int64
+	line int
+	raw  []byte // code_evidence JSONB
+}
+
+// defectCandidatesTx lists existing findings in taskID whose canonical
+// dedupe_key starts with "CWE|normalized_path|", i.e. same CWE and same file.
+// Rows are locked so concurrent merges serialize on the same survivors.
+func defectCandidatesTx(ctx context.Context, tx *sql.Tx, taskID int64, cwe, codePath string) ([]defectCandidate, error) {
+	prefix := fmt.Sprintf("%s|%s|", strings.TrimSpace(cwe), audit.NormalizeCodePath(codePath))
+	rows, err := tx.QueryContext(ctx, `SELECT id, dedupe_key, code_evidence FROM findings
+WHERE task_id=$1 AND dedupe_key LIKE $2 ESCAPE '\' FOR UPDATE`, taskID, escapeLike(prefix))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []defectCandidate
+	for rows.Next() {
+		var c defectCandidate
+		var key string
+		if err := rows.Scan(&c.id, &key, &c.raw); err != nil {
+			return nil, err
+		}
+		if parts := strings.Split(key, "|"); len(parts) >= 3 {
+			c.line, _ = strconv.Atoi(parts[2])
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// escapeLike escapes LIKE wildcards so a literal dedupe_key prefix match never
+// treats path characters as patterns.
+func escapeLike(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
+}
+
+// nearestDefectTarget returns the candidate whose line is closest to line, or
+// nil when every candidate is farther than MaxDefectMergeLineSpan. Merging into
+// the nearest line gives order-independent single-linkage clusters.
+func nearestDefectTarget(cands []defectCandidate, line int) *defectCandidate {
+	var best *defectCandidate
+	bestDist := MaxDefectMergeLineSpan + 1
+	for i := range cands {
+		dist := cands[i].line - line
+		if dist < 0 {
+			dist = -dist
+		}
+		if dist < bestDist {
+			best = &cands[i]
+			bestDist = dist
+		}
+	}
+	return best
+}
+
+// defectGroupKey is the stable cluster identity assigned at creation:
+// "CWE|normalized_path|L<first-site line>". Merged reports keep the survivor's
+// key; the column exists for report aggregation and future manual split.
+func defectGroupKey(cwe, codePath string, line int) string {
+	return fmt.Sprintf("%s|%s|L%d", strings.TrimSpace(cwe), audit.NormalizeCodePath(codePath), line)
+}
+
+// mergeCodeEvidence merges a new report into the surviving evidence of a
+// defect. The stronger verification (confirmed > candidate > unverified >
+// design_intent > refuted) wins and carries its source/sink/trace chain;
+// confidence and severity take the max; engine evidence is unioned; sink sites
+// are always unioned.
+func mergeCodeEvidence(target, fresh audit.CodeEvidence) audit.CodeEvidence {
+	if audit.VerificationStrength(fresh.Verification.Status) > audit.VerificationStrength(target.Verification.Status) {
+		target.Verification = fresh.Verification
+		target.Source = fresh.Source
+		target.Sink = fresh.Sink
+		target.Trace = fresh.Trace
+		target.Sanitizers = fresh.Sanitizers
+		target.SemanticChain = fresh.SemanticChain
+		target.Reachability = fresh.Reachability
+		target.Preconditions = fresh.Preconditions
+		target.Impact = fresh.Impact
+		target.POC = fresh.POC
+	}
+	if fresh.Confidence > target.Confidence {
+		target.Confidence = fresh.Confidence
+	}
+	if audit.SeverityRank(fresh.Severity) > audit.SeverityRank(target.Severity) {
+		target.Severity = fresh.Severity
+	}
+	for _, engine := range fresh.Engines {
+		found := false
+		for _, existing := range target.Engines {
+			if existing.Name == engine.Name && existing.RawRef == engine.RawRef {
+				found = true
+				break
+			}
+		}
+		if !found {
+			target.Engines = append(target.Engines, engine)
+		}
+	}
+	target.SinkSites = audit.MergeSinkSites(target.SinkSites, fresh.SinkSites)
+	return target
+}
+
+// syncFindingNodeEvidenceTx updates the exploration-node payload of a finding
+// so the per-task graph view agrees with the findings row.
+func syncFindingNodeEvidenceTx(ctx context.Context, tx *sql.Tx, taskID, findingID int64, ev audit.CodeEvidence) error {
+	var nodeID sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `SELECT node_id FROM findings WHERE id=$1 AND task_id=$2`, findingID, taskID).Scan(&nodeID); err != nil {
+		return err
+	}
+	if !nodeID.Valid {
+		return nil
+	}
+	var payloadRaw []byte
+	err := tx.QueryRowContext(ctx, `
+SELECT payload FROM exploration_nodes
+WHERE id=$1 AND exploration_id=(SELECT exploration_id FROM tasks WHERE id=$2)
+FOR UPDATE`, nodeID.Int64, taskID).Scan(&payloadRaw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("%w: finding node %d 不属于任务 %d", ErrFindingNotFound, nodeID.Int64, taskID)
+	}
+	if err != nil {
+		return err
+	}
+	payload := map[string]any{}
+	if len(bytes.TrimSpace(payloadRaw)) > 0 {
+		if err := json.Unmarshal(payloadRaw, &payload); err != nil {
+			return fmt.Errorf("decode finding node payload: %w", err)
+		}
+		if payload == nil {
+			payload = map[string]any{}
+		}
+	}
+	payload["verification"] = ev.Verification.Status
+	payload["code_evidence"] = ev
+	payload["confidence"] = ev.Confidence
+	payload["severity"] = ev.Severity
+	nodeJSON, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("encode finding node payload: %w", err)
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE exploration_nodes SET payload=$2::jsonb WHERE id=$1`,
+		nodeID.Int64, string(jsonbClean(nodeJSON)))
+	return err
+}
+
+// mergeDefectTx merges a new code-audit report into an existing finding of the
+// same defect (same task, same CWE, same file, line within
+// MaxDefectMergeLineSpan). It returns the surviving finding when a merge
+// happened and nil when no candidate is close enough. The surviving row is
+// updated under the transaction's advisory lock with the unioned sink sites and
+// any verification/confidence/severity upgrades; its exploration-node payload
+// is synced so the graph view agrees.
+func mergeDefectTx(ctx context.Context, tx *sql.Tx, taskID int64, cwe, codePath string, codeLine int, codeEvidence json.RawMessage) (*RecordedFinding, error) {
+	if taskID <= 0 || strings.TrimSpace(cwe) == "" || strings.TrimSpace(codePath) == "" ||
+		codeLine <= 0 || len(bytes.TrimSpace(codeEvidence)) == 0 {
+		return nil, nil
+	}
+	cands, err := defectCandidatesTx(ctx, tx, taskID, cwe, codePath)
+	if err != nil {
+		return nil, err
+	}
+	if len(cands) == 0 {
+		return nil, nil
+	}
+	target := nearestDefectTarget(cands, codeLine)
+	if target == nil {
+		return nil, nil
+	}
+
+	var targetEv audit.CodeEvidence
+	if len(bytes.TrimSpace(target.raw)) > 0 {
+		if err := json.Unmarshal(target.raw, &targetEv); err != nil {
+			return nil, fmt.Errorf("decode target finding code_evidence: %w", err)
+		}
+	}
+	var freshEv audit.CodeEvidence
+	if err := json.Unmarshal(codeEvidence, &freshEv); err != nil {
+		return nil, fmt.Errorf("decode incoming finding code_evidence: %w", err)
+	}
+	merged := mergeCodeEvidence(targetEv, freshEv)
+	raw, err := audit.MarshalCodeEvidence(merged)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE findings SET
+code_evidence=$3::jsonb, verification=$4, confidence=$5, severity=$6,
+defect_group=COALESCE(NULLIF(defect_group,''),$7), evidence_version=evidence_version+1
+WHERE id=$1 AND task_id=$2`,
+		target.id, taskID, string(jsonbClean(raw)), merged.Verification.Status, merged.Confidence, merged.Severity, defectGroupKey(cwe, codePath, target.line)); err != nil {
+		return nil, err
+	}
+	if err := syncFindingNodeEvidenceTx(ctx, tx, taskID, target.id, merged); err != nil {
+		return nil, err
+	}
+	out := &RecordedFinding{FindingID: target.id, Duplicate: true}
+	var nodeID sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `SELECT node_id FROM findings WHERE id=$1`, target.id).Scan(&nodeID); err != nil {
+		return nil, err
+	}
+	if nodeID.Valid {
+		out.NodeID = nodeID.Int64
+	}
+	traffic, err := FindingTrafficTx(tx, target.id)
+	if err != nil && !errors.Is(err, ErrFindingNotFound) {
+		return nil, err
+	}
+	out.Traffic = traffic
+	return out, nil
+}
+
 // ctx 由调用方传入本次事务所用的上下文（而非在内部取 context.Background）：
 // 事务内新加的推送事件写入同样应受调用方的取消与超时约束。
 func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, prepared []PreparedTrafficEvidence) (*RecordedFinding, error) {
@@ -418,6 +638,18 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, pre
 		}
 		if existing != nil {
 			return existing, nil
+		}
+	}
+
+	// 缺陷合并：同一 CWE+文件、行距≤MaxDefectMergeLineSpan 的重复报告并入既有
+	// finding（sink_sites 累加、验证级别/置信度/严重度取强），不再新建节点。
+	if in.TaskID > 0 {
+		merged, err := mergeDefectTx(ctx, tx, in.TaskID, in.CWEID, in.CodePath, in.CodeLine, codeEvidence)
+		if err != nil {
+			return nil, err
+		}
+		if merged != nil {
+			return merged, nil
 		}
 	}
 
@@ -606,6 +838,18 @@ func (d *DB) AddCodeFinding(in CodeFindingInput) (id int64, duplicate bool, err 
 	err = d.WithEvidenceTx(context.Background(), func(tx *sql.Tx) error {
 		if err := LockTaskEvidenceTx(tx, in.TaskID); err != nil {
 			return err
+		}
+		// 缺陷合并（同 AddCodeFinding 的独立行路径）：附近行距的同类报告并入
+		// 既有 finding，调用方得到 duplicate=true 与既有 id。
+		if in.TaskID > 0 {
+			merged, err := mergeDefectTx(context.Background(), tx, in.TaskID, in.CWEID, in.CodePath, in.CodeLine, codeEvidence)
+			if err != nil {
+				return err
+			}
+			if merged != nil {
+				id, duplicate = merged.FindingID, true
+				return nil
+			}
 		}
 		insert := func(onConflict string) error {
 			q := `INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids,

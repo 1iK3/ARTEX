@@ -961,6 +961,23 @@ func (d *AuditDirector) maybeCompleteAudit(t *Task, session *db.AuditSession) {
 		}
 	}
 
+	if !gatesPassed && !atMaxRounds && phaseIntentCounts[audit.PhaseDetect] > 0 {
+		dispatched, dispatchErr := d.dispatchAuditSiteDeepDives(t, session, intents, rows)
+		if dispatchErr != nil {
+			log.Printf("[audit] task %s 派发站点深挖意图失败: %v", t.ID, dispatchErr)
+			d.emit(t, db.Activity{Worker: "system", Kind: "text", IsError: true,
+				Summary: "代码审计：派发站点级深挖意图失败", Detail: dispatchErr.Error()})
+			t.Notify()
+			return
+		}
+		if dispatched > 0 {
+			d.emit(t, db.Activity{Worker: "system", Kind: "text",
+				Summary: fmt.Sprintf("代码审计：S4 批次意图已结束，为 %d 个高优先级 sink 站点派发站点级深挖（S4D）", dispatched)})
+			t.Notify()
+			return
+		}
+	}
+
 	sinkCandidates := buildAuditCoverageCandidates(rows, 8, 25)
 	decision := decideAuditCompletion(0, 0, gatesPassed, atMaxRounds, zeroNewStreak,
 		len(sinkCandidates) > 0, len(phaseCandidates) > 0)
@@ -1011,6 +1028,147 @@ func (d *AuditDirector) maybeCompleteAudit(t *Task, session *db.AuditSession) {
 				status, session.Round, session.MaxRounds, gatesPassed),
 		})
 		t.Notify()
+	}
+}
+
+// auditSiteDeepDiveCapPerRound bounds site deep dives dispatch per round so a
+// project with many resource-loading sites cannot blow the LLM budget.
+const auditSiteDeepDiveCapPerRound = 8
+
+// auditSiteDeepDiveSeedPrefix identifies site deep-dive seed keys ("S4D:...").
+const auditSiteDeepDiveSeedPrefix = "S4D:"
+
+// dispatchAuditSiteDeepDives dispatches focused single-site deep-dive intents
+// (S4D) for high-value sink sites whose batch detection pass finished without a
+// finding. It is idempotent: seed-key existence skips sites already deep-dived
+// (in any round) and the per-round cap stops runaway dispatch. It returns the
+// number of intents created; the caller keeps the round open when > 0.
+func (d *AuditDirector) dispatchAuditSiteDeepDives(t *Task, session *db.AuditSession, intents []*db.Node, rows []db.AuditCoverage) (int, error) {
+	existing := 0
+	for _, intent := range intents {
+		if intent == nil || intent.Kind != db.KindIntent || intent.State == "deleted" {
+			continue
+		}
+		if auditIntentRound(intent.Payload) != session.Round {
+			continue
+		}
+		if strings.HasPrefix(auditIntentSeedKey(intent.Payload), auditSiteDeepDiveSeedPrefix) {
+			existing++
+		}
+	}
+	candidates := siteDeepDiveCandidates(rows, existing, auditSiteDeepDiveCapPerRound)
+	dispatched := 0
+	for _, row := range candidates {
+		site := audit.SinkSite{
+			Language: row.Language, CWE: row.CWE, Path: row.Path, Symbol: row.Symbol,
+			Line: row.Line, SinkKey: row.SinkKey, Receiver: auditCoverageReceiver(row),
+		}
+		seed := auditSiteDeepDiveSeed(site)
+		intentID, exists, err := auditSeedIntentExists(t, seed)
+		if err != nil {
+			return dispatched, err
+		}
+		if exists {
+			// A retried completion must repair ownership without duplicating.
+			if intentID > 0 && (row.IntentID == nil || *row.IntentID != intentID) {
+				if err := d.s.m.pg.ReassignAuditCoverage(session.ID, session.Round, row.SinkKey, intentID); err != nil {
+					return dispatched, err
+				}
+			}
+			continue
+		}
+		intentID, err = t.Store.AddIntent(auditSeedPayload(seed, session.Round), seed.Priority, nil, "audit_director")
+		if err != nil {
+			return dispatched, fmt.Errorf("派发站点深挖意图失败: %w", err)
+		}
+		if err := d.s.m.pg.ReassignAuditCoverage(session.ID, session.Round, row.SinkKey, intentID); err != nil {
+			return dispatched, fmt.Errorf("转移覆盖行 %s 归属失败: %w", row.SinkKey, err)
+		}
+		dispatched++
+	}
+	return dispatched, nil
+}
+
+// siteDeepDiveCandidates selects at most cap-existing high-value sink sites
+// whose batch verdict is not already a finding. Planned/missed rows sort before
+// scanned/benign rows so genuinely uncovered sites are deep-dived first.
+func siteDeepDiveCandidates(rows []db.AuditCoverage, existing, limit int) []db.AuditCoverage {
+	remaining := limit - existing
+	if remaining <= 0 {
+		return nil
+	}
+	type ranked struct {
+		row   db.AuditCoverage
+		order int
+		rank  int
+	}
+	candidates := make([]ranked, 0, remaining)
+	for _, row := range rows {
+		if !strings.EqualFold(strings.TrimSpace(row.Kind), audit.CoverageKindSinkSite) {
+			continue
+		}
+		order := 0
+		switch strings.ToLower(strings.TrimSpace(row.Status)) {
+		case audit.CoverageStatusPlanned, audit.CoverageStatusMissed:
+			order = 0
+		case audit.CoverageStatusScanned, audit.CoverageStatusBenign:
+			order = 1
+		default:
+			// candidate (already a finding) and exempt are not deep-dive work.
+			continue
+		}
+		rank := audit.SiteRank(row.Symbol, auditCoverageReceiver(row))
+		if !audit.SiteDeepDiveEligible(rank) {
+			continue
+		}
+		candidates = append(candidates, ranked{row: row, order: order, rank: rank})
+	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		a, b := candidates[i], candidates[j]
+		if a.order != b.order {
+			return a.order < b.order
+		}
+		if a.rank != b.rank {
+			return a.rank < b.rank
+		}
+		if a.row.Path != b.row.Path {
+			return a.row.Path < b.row.Path
+		}
+		if a.row.Line != b.row.Line {
+			return a.row.Line < b.row.Line
+		}
+		return a.row.Symbol < b.row.Symbol
+	})
+	if len(candidates) > remaining {
+		candidates = candidates[:remaining]
+	}
+	out := make([]db.AuditCoverage, 0, len(candidates))
+	for _, candidate := range candidates {
+		out = append(out, candidate.row)
+	}
+	return out
+}
+
+// auditSiteDeepDiveSeed builds the S4D seed intent for one anchored sink site.
+func auditSiteDeepDiveSeed(site audit.SinkSite) auditSeedIntent {
+	rank := audit.SiteRank(site.Symbol, site.Receiver)
+	return auditSeedIntent{
+		Key:   auditSiteDeepDiveSeedPrefix + site.Language + ":" + site.CWE + ":" + site.SinkKey,
+		Phase: audit.PhaseDetect,
+		Summary: fmt.Sprintf("S4 站点深挖：%s %s @%s:%d（%s）——按 RESOURCE-NAME TRACE → INTENT vs CAPABILITY → CHAIN CONSTRUCTION → VERDICT 四步协议单点深挖；report_code_finding 必须锚定该 file:line，无漏洞则提交 benign 覆盖回执。",
+			site.Language, site.CWE, site.Path, site.Line, site.Symbol),
+		CWE:      site.CWE,
+		Language: site.Language,
+		Modules:  []string{auditModuleForPath(site.Path)},
+		SinkKeys: []string{site.SinkKey},
+		Deliverables: []string{
+			"逐站点深挖结论（candidate/benign）",
+			"锚定 site 的 finding 或 benign 覆盖回执",
+		},
+		Priority:       9,
+		DeepDive:       true,
+		Site:           &site,
+		SeedHypotheses: audit.DeepDiveSeedHypotheses(site.Language, site.CWE, rank),
 	}
 }
 
@@ -1609,6 +1767,13 @@ type auditSeedIntent struct {
 	SinkKeys     []string
 	Deliverables []string
 	Priority     int
+	// DeepDive marks a site deep-dive seed (S4D): a single high-value sink
+	// site that gets a dedicated focused pass after the batch detection
+	// intents finish. Site carries the anchored sink; SeedHypotheses are the
+	// Omni-Audit seed names the worker should start from.
+	DeepDive       bool
+	Site           *audit.SinkSite
+	SeedHypotheses []string
 }
 
 func buildAuditSeedIntents(plan audit.Plan, profile audit.Profile) []auditSeedIntent {
@@ -1702,20 +1867,28 @@ func buildAuditDetectionSeedIntents(sites []audit.SinkSite, batchSize int) []aud
 			chunk := b.sites[start:end]
 			sinkKeys := make([]string, 0, len(chunk))
 			moduleSet := map[string]struct{}{}
+			patternCount := 0
 			for _, site := range chunk {
 				sinkKeys = append(sinkKeys, site.SinkKey)
 				moduleSet[auditModuleForPath(site.Path)] = struct{}{}
+				if site.PatternID != "" {
+					patternCount++
+				}
 			}
 			modules := make([]string, 0, len(moduleSet))
 			for module := range moduleSet {
 				modules = append(modules, module)
 			}
 			sort.Strings(modules)
+			summary := fmt.Sprintf("S4 检测：%s %s sink 站点第 %d/%d 批（%d 个），逐点复核 source→sink→sanitizer 并提交覆盖回执。",
+				b.language, b.cwe, batch+1, totalBatches, len(chunk))
+			if patternCount > 0 {
+				summary += fmt.Sprintf(" 本批含 %d 个 pattern_evidence 站点，按对应复核清单逐点核实（如 CWE-1321 原型污染清单）。", patternCount)
+			}
 			seeds = append(seeds, auditSeedIntent{
-				Key:   fmt.Sprintf("S4:%s:%s:%d", b.language, b.cwe, batch),
-				Phase: audit.PhaseDetect,
-				Summary: fmt.Sprintf("S4 检测：%s %s sink 站点第 %d/%d 批（%d 个），逐点复核 source→sink→sanitizer 并提交覆盖回执。",
-					b.language, b.cwe, batch+1, totalBatches, len(chunk)),
+				Key:      fmt.Sprintf("S4:%s:%s:%d", b.language, b.cwe, batch),
+				Phase:    audit.PhaseDetect,
+				Summary:  summary,
 				CWE:      b.cwe,
 				Language: b.language,
 				Modules:  modules,
@@ -1756,6 +1929,21 @@ func auditSeedPayload(seed auditSeedIntent, round int) map[string]any {
 	}
 	if seed.CWE != "" {
 		auditPayload["cwe"] = seed.CWE
+	}
+	if seed.DeepDive && seed.Site != nil {
+		auditPayload["deep_dive"] = true
+		auditPayload["site"] = map[string]any{
+			"language": seed.Site.Language,
+			"cwe":      seed.Site.CWE,
+			"path":     seed.Site.Path,
+			"line":     seed.Site.Line,
+			"symbol":   seed.Site.Symbol,
+			"receiver": seed.Site.Receiver,
+			"sink_key": seed.Site.SinkKey,
+		}
+		if len(seed.SeedHypotheses) > 0 {
+			auditPayload["seed_hypotheses"] = append([]string(nil), seed.SeedHypotheses...)
+		}
 	}
 	return map[string]any{"summary": seed.Summary, "audit": auditPayload}
 }
@@ -1941,9 +2129,24 @@ func auditPlanCoverageRows(sessionID int64, plan audit.Plan, sites []audit.SinkS
 			Language: site.Language, CWE: site.CWE, Module: auditModuleForPath(site.Path),
 			Path: site.Path, Line: site.Line, Symbol: site.Symbol, SinkKey: site.SinkKey,
 			Status: audit.CoverageStatusPlanned, Engine: backend,
+			Evidence: auditSinkSiteEvidence(site),
 		})
 	}
 	return rows
+}
+
+// auditSinkSiteEvidence carries the prescan receiver in the coverage row's
+// evidence JSON (used by site deep dives for ranking). It is nil when the
+// receiver is empty so legacy rows keep a null evidence.
+func auditSinkSiteEvidence(site audit.SinkSite) json.RawMessage {
+	if strings.TrimSpace(site.Receiver) == "" {
+		return nil
+	}
+	raw, err := json.Marshal(map[string]string{"receiver": site.Receiver})
+	if err != nil {
+		return nil
+	}
+	return raw
 }
 
 func auditModuleForPath(rel string) string {

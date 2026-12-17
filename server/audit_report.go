@@ -59,6 +59,7 @@ type auditReportHypothesis struct {
 type auditReportFinding struct {
 	ID            int64                    `json:"id"`
 	CWE           string                   `json:"cwe,omitempty"`
+	CWEKnowledge  *audit.CWEKnowledge      `json:"cwe_knowledge,omitempty"`
 	Title         string                   `json:"title"`
 	Severity      string                   `json:"severity"`
 	Verification  string                   `json:"verification"`
@@ -76,6 +77,7 @@ type auditReportFinding struct {
 	Source        *audit.CodeLocation      `json:"source,omitempty"`
 	Sink          *audit.CodeLocation      `json:"sink,omitempty"`
 	Trace         []audit.TraceStep        `json:"trace,omitempty"`
+	SinkSites     []audit.SinkSiteRef      `json:"sink_sites,omitempty"`
 	Sanitizers    []audit.SanitizerVerdict `json:"sanitizers,omitempty"`
 	Engines       []audit.EngineEvidence   `json:"engines,omitempty"`
 	Reachability  *audit.Reachability      `json:"reachability,omitempty"`
@@ -595,6 +597,9 @@ func writeAuditReportFinding(b *strings.Builder, index int, finding auditReportF
 		inlineMarkdown(firstNonBlank(finding.Severity, "unknown")),
 		inlineMarkdown(firstNonBlank(finding.CWE, "CWE 未标注")),
 		inlineMarkdown(firstNonBlank(finding.Title, "未命名发现")), status)
+	if finding.CWEKnowledge != nil {
+		fmt.Fprintf(b, "- 漏洞类型：%s（%s）\n", inlineMarkdown(finding.CWEKnowledge.NameCN), inlineMarkdown(finding.CWE))
+	}
 	location := firstNonBlank(finding.Path, "-")
 	if finding.Line > 0 {
 		location = fmt.Sprintf("%s:%d", location, finding.Line)
@@ -603,6 +608,9 @@ func writeAuditReportFinding(b *strings.Builder, index int, finding auditReportF
 		location += " (" + finding.Symbol + ")"
 	}
 	fmt.Fprintf(b, "- 位置：`%s`\n", inlineMarkdown(location))
+	if finding.CWEKnowledge != nil {
+		fmt.Fprintf(b, "- 定级依据：%s（%s）\n", inlineMarkdown(audit.SeverityCVSS(finding.Severity)), inlineMarkdown(finding.CWE))
+	}
 	fmt.Fprintf(b, "- 验证：%s；置信度 %.2f", inlineMarkdown(verification), finding.Confidence)
 	if finding.VerifyMethod != "" {
 		fmt.Fprintf(b, "；方式：%s", inlineMarkdown(finding.VerifyMethod))
@@ -637,6 +645,16 @@ func writeAuditReportFinding(b *strings.Builder, index int, finding auditReportF
 				note = " — " + step.Note
 			}
 			fmt.Fprintf(b, "  %d. `%s:%d` (%s)%s\n", i+1, inlineMarkdown(step.Path), step.Line, inlineMarkdown(step.Symbol), inlineMarkdown(note))
+		}
+	}
+	if len(finding.SinkSites) > 0 {
+		b.WriteString("- 关联站点：\n")
+		for _, site := range finding.SinkSites {
+			symbol := ""
+			if site.Symbol != "" {
+				symbol = " (" + site.Symbol + ")"
+			}
+			fmt.Fprintf(b, "  - `%s:%d`%s\n", inlineMarkdown(site.Path), site.Line, inlineMarkdown(symbol))
 		}
 	}
 	if len(finding.Sanitizers) > 0 {
@@ -674,6 +692,9 @@ func writeAuditReportFinding(b *strings.Builder, index int, finding auditReportF
 		fmt.Fprintf(b, "- PoC：kind=%s；artifact=%s；executed=%v；%s\n",
 			inlineMarkdown(finding.POC.Kind), inlineMarkdown(finding.POC.ArtifactPath),
 			finding.POC.Executed, inlineMarkdown(finding.POC.Description))
+	}
+	if finding.CWEKnowledge != nil && finding.CWEKnowledge.FixCN != "" {
+		fmt.Fprintf(b, "- 修复建议：%s\n", inlineMarkdown(finding.CWEKnowledge.FixCN))
 	}
 	if finding.Evidence != "" {
 		b.WriteString("\n**证据**\n\n")
@@ -729,6 +750,7 @@ func buildAuditReportFinding(raw *db.DBFinding, redactPaths []string) auditRepor
 		finding.Source = cloneCodeLocation(evidence.Source)
 		finding.Sink = cloneCodeLocation(evidence.Sink)
 		finding.Trace = append([]audit.TraceStep(nil), evidence.Trace...)
+		finding.SinkSites = append([]audit.SinkSiteRef(nil), evidence.SinkSites...)
 		finding.Sanitizers = append([]audit.SanitizerVerdict(nil), evidence.Sanitizers...)
 		finding.Engines = append([]audit.EngineEvidence(nil), evidence.Engines...)
 		finding.Reachability = cloneReachability(evidence.Reachability)
@@ -741,6 +763,10 @@ func buildAuditReportFinding(raw *db.DBFinding, redactPaths []string) auditRepor
 	}
 	if finding.Title == "" {
 		finding.Title = firstNonBlank(raw.Summary, raw.VulnClass, "未命名发现")
+	}
+	if knowledge, ok := audit.CWEKnowledgeFor(finding.CWE); ok {
+		kb := knowledge
+		finding.CWEKnowledge = &kb
 	}
 	finding.Path = sanitizeAuditText(finding.Path, redactPaths)
 	finding.Title = sanitizeAuditText(finding.Title, redactPaths)
@@ -760,6 +786,10 @@ func buildAuditReportFinding(raw *db.DBFinding, redactPaths []string) auditRepor
 		finding.Trace[i].Path = sanitizeAuditText(finding.Trace[i].Path, redactPaths)
 		finding.Trace[i].Symbol = sanitizeAuditText(finding.Trace[i].Symbol, redactPaths)
 		finding.Trace[i].Note = sanitizeAuditText(finding.Trace[i].Note, redactPaths)
+	}
+	for i := range finding.SinkSites {
+		finding.SinkSites[i].Path = sanitizeAuditText(finding.SinkSites[i].Path, redactPaths)
+		finding.SinkSites[i].Symbol = sanitizeAuditText(finding.SinkSites[i].Symbol, redactPaths)
 	}
 	for i := range finding.Sanitizers {
 		finding.Sanitizers[i].Symbol = sanitizeAuditText(finding.Sanitizers[i].Symbol, redactPaths)

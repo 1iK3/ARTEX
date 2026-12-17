@@ -1,0 +1,65 @@
+{
+  "name": "fastjson-1.2.83",
+  "repo": "https://github.com/alibaba/fastjson (tag 1.2.83)",
+  "language": "java",
+  "note": "fastjson 1.2.83 — 含 2026-07 公开的 autotype 新漏洞(QVD-2026-43021 / CVE-2026-16723, CVSS 9.8):checkAutoType 的 @JSONType 注解探测无条件执行,绕过黑名单;typeName 可控 + getResourceAsStream 远程 JAR 加载(jar:http)→ 无需 AutoType、无需 gadget 的 RCE",
+  "expected": [
+    {
+      "file": "src/main/java/com/alibaba/fastjson/JSON.java",
+      "cwe": "CWE-502",
+      "title": "parse/parseObject 反序列化入口(用户输入直达 checkAutoType)",
+      "sites": [
+        {
+          "symbol": "JSON.parse",
+          "file": "src/main/java/com/alibaba/fastjson/JSON.java",
+          "line": 175,
+          "receiver": "static"
+        }
+      ]
+    },
+    {
+      "file": "src/main/java/com/alibaba/fastjson/parser/ParserConfig.java",
+      "cwe": "CWE-502",
+      "title": "checkAutoType @JSONType 注解探测绕过 deny 黑名单(autoTypeSupport=false 仍执行,QVD-2026-43021)",
+      "sites": [
+        {
+          "symbol": "checkAutoType",
+          "file": "src/main/java/com/alibaba/fastjson/parser/ParserConfig.java",
+          "line": 1299,
+          "receiver": "this"
+        }
+      ]
+    },
+    {
+      "file": "src/main/java/com/alibaba/fastjson/parser/ParserConfig.java",
+      "cwe": "CWE-502",
+      "cweAliases": [
+        "CWE-470",
+        "CWE-94",
+        "CWE-918"
+      ],
+      "title": "getResourceAsStream 远程类加载(typeName.replace('.','/')+'.class' 可构造 jar:http URL → 远程 JAR)",
+      "sites": [
+        {
+          "symbol": "getResourceAsStream",
+          "file": "src/main/java/com/alibaba/fastjson/parser/ParserConfig.java",
+          "line": 1484,
+          "receiver": "defaultClassLoader"
+        }
+      ]
+    },
+    {
+      "file": "src/main/java/com/alibaba/fastjson/parser/DefaultJSONParser.java",
+      "cwe": "CWE-502",
+      "title": "默认解析器 autotype 反序列化入口",
+      "sites": [
+        {
+          "symbol": "DefaultJSONParser.parse",
+          "file": "src/main/java/com/alibaba/fastjson/parser/DefaultJSONParser.java",
+          "line": 315,
+          "receiver": "this"
+        }
+      ]
+    }
+  ]
+}

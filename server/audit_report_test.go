@@ -148,6 +148,8 @@ func TestRenderAuditReport(t *testing.T) {
 		"SQL 注入", "未确认", "CWE-89", "CWE-79", "Source：", "Sink：",
 		"internal/pay/db.go:42", "quoteIdentifier=missing", "no_sinks: fixture",
 		"2026-10-27T01:02:03Z",
+		"漏洞类型：命令注入（CWE-78）", "定级依据：CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H（CWE-78）",
+		"修复建议：避免拼接命令字符串",
 	} {
 		if !strings.Contains(md, want) {
 			t.Errorf("markdown lacks %q", want)

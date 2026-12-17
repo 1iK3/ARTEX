@@ -6,7 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -82,11 +82,12 @@ func TestShellQuote(t *testing.T) {
 
 // TestExecPython runs a real Python script end-to-end: it must read params from
 // stdin JSON and the mirrored env var, then print — verifying the whole script
-// param-passing path. Skips if no python3.
+// param-passing path. Skips if no *usable* python3 (a WindowsApps store-alias
+// stub resolves on PATH but cannot run).
 func TestExecPython(t *testing.T) {
-	interp, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("python3 unavailable")
+	interp := detectPython()
+	if interp == "" {
+		t.Skip("no usable python interpreter (absent or a dead WindowsApps stub)")
 	}
 	code := `import json,sys,os
 a = json.load(sys.stdin)
@@ -157,11 +158,12 @@ func TestRunHTTPTool(t *testing.T) {
 }
 
 func TestDetectPython(t *testing.T) {
-	if _, err := exec.LookPath("python3"); err != nil {
-		t.Skip("python3 unavailable")
+	p := detectPython()
+	if p == "" {
+		t.Skip("no usable python interpreter (python3/python absent or a dead WindowsApps stub)")
 	}
-	if p := detectPython(); p == "" {
-		t.Fatal("detectPython returned empty despite python3 on PATH")
+	if !filepath.IsAbs(p) {
+		t.Fatalf("detectPython returned non-absolute path %q", p)
 	}
 }
 

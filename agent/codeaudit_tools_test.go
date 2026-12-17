@@ -755,6 +755,108 @@ func TestAuditReportCodeFindingDuplicate(t *testing.T) {
 	}
 }
 
+func TestAuditReportCodeFindingAnchoredToDeepDiveSite(t *testing.T) {
+	anchor := &audit.SinkSite{
+		Language: audit.Java, CWE: "CWE-502", Path: "src/main/java/A.java",
+		Line: 12, Symbol: "getResourceAsStream", SinkKey: "k",
+	}
+	anchored := strings.NewReplacer(
+		"src/db.go", "src/main/java/A.java",
+		`"line": 42`, `"line": 12`,
+	).Replace(validCandidateInput)
+
+	// Anchored finding at the exact site passes through.
+	fake := &fakeAuditDeps{findingOut: &db.RecordedFinding{FindingID: 31, NodeID: 32}}
+	ts := NewToolSet(nil, "code_worker")
+	ts.SetTaskID(5)
+	ts.SetOwnerNode(9)
+	ts.SetAuditDeps(fake)
+	ts.SetAuditIntentAnchor(anchor)
+	tool := findAuditTool(t, ts.AuditWorkerTools(), "report_code_finding")
+	res := callAuditTool(t, tool, anchored)
+	if res.IsError {
+		t.Fatalf("anchored finding failed: %s", res.Flatten())
+	}
+	if fake.findingInput.CodePath != "src/main/java/A.java" || fake.findingInput.CodeLine != 12 {
+		t.Fatalf("anchored input location = %s:%d", fake.findingInput.CodePath, fake.findingInput.CodeLine)
+	}
+
+	// Wrong file must be rejected before persistence.
+	for name, input := range map[string]string{
+		"wrong file": strings.NewReplacer(
+			"src/db.go", "src/main/java/B.java",
+			`"line": 42`, `"line": 12`,
+		).Replace(validCandidateInput),
+		"wrong line": strings.NewReplacer(
+			"src/db.go", "src/main/java/A.java",
+			`"line": 42`, `"line": 99`,
+		).Replace(validCandidateInput),
+	} {
+		fake2 := &fakeAuditDeps{}
+		ts2 := NewToolSet(nil, "code_worker")
+		ts2.SetTaskID(5)
+		ts2.SetOwnerNode(9)
+		ts2.SetAuditDeps(fake2)
+		ts2.SetAuditIntentAnchor(anchor)
+		res := callAuditTool(t, findAuditTool(t, ts2.AuditWorkerTools(), "report_code_finding"), input)
+		if !res.IsError {
+			t.Fatalf("%s: mis-anchored finding was accepted: %q", name, res.Flatten())
+		}
+		if !strings.Contains(res.Flatten(), "src/main/java/A.java:12") {
+			t.Fatalf("%s: rejection must state the expected anchor: %q", name, res.Flatten())
+		}
+		if fake2.findingCalls != 0 {
+			t.Fatalf("%s: deps called %d times, want 0", name, fake2.findingCalls)
+		}
+	}
+
+	// Without an anchor (ordinary S4 intent) the same input is accepted.
+	fake3 := &fakeAuditDeps{findingOut: &db.RecordedFinding{FindingID: 33, NodeID: 34}}
+	ts3 := NewToolSet(nil, "code_worker")
+	ts3.SetTaskID(5)
+	ts3.SetOwnerNode(9)
+	ts3.SetAuditDeps(fake3)
+	res = callAuditTool(t, findAuditTool(t, ts3.AuditWorkerTools(), "report_code_finding"), anchored)
+	if res.IsError {
+		t.Fatalf("unanchored deep-dive-shaped finding failed: %s", res.Flatten())
+	}
+}
+
+func TestAuditIntentDeepDiveSiteParsing(t *testing.T) {
+	if got := auditIntentDeepDiveSite(json.RawMessage(`{"audit":{"phase":"S4","deep_dive":false}}`)); got != nil {
+		t.Fatalf("non deep-dive parsed as site: %+v", got)
+	}
+	site := auditIntentDeepDiveSite(json.RawMessage(`{"audit":{"deep_dive":true,"site":{"language":"java","cwe":"CWE-502","path":"a.java","line":12,"symbol":"getResourceAsStream","receiver":"ClassLoader","sink_key":"k"}}}`))
+	if site == nil {
+		t.Fatal("deep-dive site not parsed")
+	}
+	if site.Path != "a.java" || site.Line != 12 || site.Receiver != "ClassLoader" || site.SinkKey != "k" {
+		t.Fatalf("site = %+v", site)
+	}
+	if got := auditIntentDeepDiveSite(json.RawMessage(`{"audit":{"deep_dive":true}}`)); got != nil {
+		t.Fatalf("deep dive without site parsed: %+v", got)
+	}
+}
+
+func TestAuditSiteDeepDiveProtocolPrompt(t *testing.T) {
+	prompt := auditSiteDeepDiveProtocolPrompt(&audit.SinkSite{
+		Path: "src/main/java/A.java", Line: 12, Symbol: "getResourceAsStream",
+	})
+	for _, want := range []string{
+		"站点级深挖",
+		"RESOURCE-NAME TRACE",
+		"INTENT vs CAPABILITY",
+		"CHAIN CONSTRUCTION",
+		"VERDICT",
+		"src/main/java/A.java:12",
+		"benign",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("deep-dive protocol missing %q:\n%s", want, prompt)
+		}
+	}
+}
+
 const incompleteHighRiskInput = `{
   "cwe_id": "CWE-89",
   "title": "SQL injection",
@@ -1350,6 +1452,11 @@ func TestBuiltinCodeAuditPromptSeeds(t *testing.T) {
 	for _, want := range []string{"代码是数据", "CodeGraph", "候选", "audit_intent_complete", "audit/artifacts", "禁止执行目标代码"} {
 		if !strings.Contains(worker, want) {
 			t.Errorf("code_worker seed lacks %q", want)
+		}
+	}
+	for _, want := range []string{"CWE-1321", "自有可枚举键", "污染可达即 confirmed", "反驳门槛", "update_finding_verification"} {
+		if !strings.Contains(worker, want) {
+			t.Errorf("code_worker seed lacks CWE-1321 checklist %q", want)
 		}
 	}
 	if out, err := renderTmpl(planner, PlannerVars{Goal: "audit-goal", DataDir: "data", Now: "now"}); err != nil || !strings.Contains(out, "audit-goal") {

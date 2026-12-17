@@ -73,6 +73,14 @@ func cloneRegistry(source Registry) Registry {
 		}
 	}
 
+	if source.PatternChecks != nil {
+		clone.PatternChecks = make([]PatternCheck, len(source.PatternChecks))
+		for i, check := range source.PatternChecks {
+			clone.PatternChecks[i] = check
+			clone.PatternChecks[i].FilterTerms = cloneStrings(check.FilterTerms)
+		}
+	}
+
 	return clone
 }
 
@@ -157,6 +165,25 @@ func (r Registry) TaintsFor(language string) []TaintRegistry {
 		if registry.Frameworks != nil {
 			out[i].Frameworks = append(json.RawMessage(nil), registry.Frameworks...)
 		}
+	}
+	return out
+}
+
+// PatternChecksFor returns copies of the deterministic pattern checks for
+// language. The result is non-nil even for unknown languages.
+func (r Registry) PatternChecksFor(language string) []PatternCheck {
+	canonical := NormalizeLanguage(language)
+	out := make([]PatternCheck, 0)
+	if canonical == "" {
+		return out
+	}
+	for _, check := range r.PatternChecks {
+		if NormalizeLanguage(check.Language) != canonical {
+			continue
+		}
+		clone := check
+		clone.FilterTerms = cloneStrings(check.FilterTerms)
+		out = append(out, clone)
 	}
 	return out
 }

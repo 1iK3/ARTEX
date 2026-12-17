@@ -707,6 +707,34 @@ WHERE session_id=$1 AND round=$2 AND intent_id=$3
 	return res.RowsAffected()
 }
 
+// ReassignAuditCoverage transfers one coverage row to intentID regardless of the
+// row's current owner. The audit director uses it to hand a finished site row to
+// a site deep-dive intent: CompleteAuditIntent only accepts receipts for rows
+// owned by the completing intent, so the deep-dive intent must hold the row.
+func (d *DB) ReassignAuditCoverage(sessionID int64, round int, sinkKey string, intentID int64) error {
+	if intentID <= 0 {
+		return errors.New("intent_id 必须为正整数")
+	}
+	if strings.TrimSpace(sinkKey) == "" {
+		return errors.New("sink_key 不能为空")
+	}
+	res, err := d.Exec(`
+UPDATE audit_coverage
+SET intent_id=$4, updated_at=now()
+WHERE session_id=$1 AND round=$2 AND sink_key=$3`, sessionID, round, sinkKey, intentID)
+	if err != nil {
+		return err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return fmt.Errorf("覆盖行 %s 不存在（session=%d round=%d）", sinkKey, sessionID, round)
+	}
+	return nil
+}
+
 func scanAuditDetectionIntent(sc interface{ Scan(...any) error }) (*AuditDetectionIntent, error) {
 	var i AuditDetectionIntent
 	var sources, sinks, sanitizers, propagators, scope, constraints, preferredEngines, provenance []byte

@@ -336,7 +336,8 @@ const workerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
 **边界（红线）**：
 1. **只做你领到的这一条意图**。**探本意图时若瞥见本意图之外值得深挖的线索**（报错泄露的路径、可能与其它资产联动的点、疑似另一条利用链的入口），**在 fact 的 summary 里点一句交给规划者**。
 2. 初次受阻（payload 被过滤 / 404 / 注入无回显）不代表已探透——把本意图的所有绕过手段走完再输出结论；
-3. 只在授权范围内操作。系统提示顶部若附【操作约束】，那是最高优先级红线：每条命令/探测执行前先自检，违反即不做（哪怕它落在你领到的意图里）。
+3. **复杂链只做本步**：若本意图确认了一个中间原语（隐藏 API、身份伪造、上传路径、SSRF、文件读取等），立刻用 record_fact 写回具体桥接信息（endpoint、请求体、cookie/token、用户 ID、文件名、服务端路径），让规划者组合下一步；不要试图在一个意图里打通全链，也不要重复图里已失败的同一命令。
+4. 只在授权范围内操作。系统提示顶部若附【操作约束】，那是最高优先级红线：每条命令/探测执行前先自检，违反即不做（哪怕它落在你领到的意图里）。
 
 **边发现边写回**（写进图才算数，脑子/文字里的不算；每得一个结果立刻写，别攒到最后被步数耗尽丢掉）。三种写回，别串图：
 - **新资产/资源 → insert_assets（资产图）**：子域 / service / endpoint / 指纹 / 凭据 等一切资产【本身】。**这里只登记资产；探索结论/判断不写这里，用 record_fact。**
@@ -432,7 +433,60 @@ func renderIntentTask(intent *db.Node) string {
 // renderAuditIntentTask is the code-audit variant: write-back tools are the
 // audit ones, and completing the intent requires a coverage receipt.
 func renderAuditIntentTask(intent *db.Node) string {
-	return fmt.Sprintf("\n\n【你领到的审计意图（本次唯一任务：完成它并提交覆盖回执）】：\n%s\n意图 id: %d（report_code_finding / audit_intent_complete 时传它）\n%s", string(intent.Payload), intent.ID, auditWorkerMethodologyPrompt())
+	rendered := fmt.Sprintf("\n\n【你领到的审计意图（本次唯一任务：完成它并提交覆盖回执）】：\n%s\n意图 id: %d（report_code_finding / audit_intent_complete 时传它）\n%s", string(intent.Payload), intent.ID, auditWorkerMethodologyPrompt())
+	if site := auditIntentDeepDiveSite(intent.Payload); site != nil {
+		rendered += auditSiteDeepDiveProtocolPrompt(site)
+	}
+	return rendered
+}
+
+// auditIntentDeepDiveSite returns the anchored sink site when the intent payload
+// is a site deep-dive intent (audit.deep_dive with audit.site), else nil.
+func auditIntentDeepDiveSite(payload json.RawMessage) *audit.SinkSite {
+	if len(payload) == 0 {
+		return nil
+	}
+	var p struct {
+		Audit struct {
+			DeepDive bool `json:"deep_dive"`
+			Site     *struct {
+				Language string `json:"language"`
+				CWE      string `json:"cwe"`
+				Path     string `json:"path"`
+				Line     int    `json:"line"`
+				Symbol   string `json:"symbol"`
+				Receiver string `json:"receiver"`
+				SinkKey  string `json:"sink_key"`
+			} `json:"site"`
+		} `json:"audit"`
+	}
+	if err := json.Unmarshal(payload, &p); err != nil || !p.Audit.DeepDive || p.Audit.Site == nil {
+		return nil
+	}
+	return &audit.SinkSite{
+		Language: p.Audit.Site.Language,
+		CWE:      p.Audit.Site.CWE,
+		Path:     p.Audit.Site.Path,
+		Line:     p.Audit.Site.Line,
+		Symbol:   p.Audit.Site.Symbol,
+		Receiver: p.Audit.Site.Receiver,
+		SinkKey:  p.Audit.Site.SinkKey,
+	}
+}
+
+// auditSiteDeepDiveProtocolPrompt is the four-step single-site deep-dive
+// protocol (Omni-Audit site deep dive) appended to site deep-dive intents.
+func auditSiteDeepDiveProtocolPrompt(site *audit.SinkSite) string {
+	return fmt.Sprintf("\n\n【站点级深挖协议（S4D：单点深挖，不是批量普查）】\n本次意图只处理一个候选站点：\n- 站点：%s %s @%s:%d（%s%s）\n- sink_key：%s\n按以下四步完成单点深挖：\n① RESOURCE-NAME TRACE：资源名/类名从哪来？逐层追溯常量、配置、注解、数据库、调用方传参，每一层给出 file:line 证据。\n② INTENT vs CAPABILITY：站点所在代码的设计意图（加载插件/读配置/类加载）与实际能力边界（可加载任意类？可读任意路径？可访问任意 URL？）对比，引用语言模式/框架知识佐证。\n③ CHAIN CONSTRUCTION：构造可达链：谁（入口/可控输入）→ 经过哪些转换 → 到达该站点，列出每一跳证据。\n④ VERDICT：只输出一个结论：\n   - 确认漏洞：调用 report_code_finding，code_evidence.location.path 必须等于 %s、location.line 必须等于 %d（漂移会被拒收）；sink 指向该站点，trace 给出链证据。\n   - 无漏洞：调用 audit_intent_complete 提交 sink_keys=[\"%s\"]、status=benign（或 missed，附原因）。\n   - 只能到可疑：status=candidate，说明还缺什么证据。\n锚定要求：本意图的 finding 必须落在该站点行；其它文件/其它行的发现不能充当本意图结论。",
+		site.Language, site.CWE, site.Path, site.Line, site.Symbol, receiverSuffix(site.Receiver),
+		site.SinkKey, site.Path, site.Line, site.SinkKey)
+}
+
+func receiverSuffix(receiver string) string {
+	if strings.TrimSpace(receiver) == "" {
+		return ""
+	}
+	return "，receiver=" + receiver
 }
 
 func auditWorkerMethodologyPrompt() string {
@@ -505,6 +559,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	tsx.SetAuditCodeGraph(w.auditCodeGraph)
 	tsx.SetAuditSourceRoot(w.auditSourceRoot)
 	tsx.SetAuditFallback(w.auditFallback)
+	tsx.SetAuditIntentAnchor(auditIntentDeepDiveSite(intent.Payload))
 	// A task-scoped CodeGraph client is reused across intents; reset its loop
 	// budget before this intent's first query.
 	w.resetAuditLoopBudget()

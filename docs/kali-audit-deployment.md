@@ -2,6 +2,8 @@
 
 本文覆盖 `Dockerfile.kali-audit` 构建的完整审计运行时：ARTEX 后端与前端、Kali 工具链、CodeGraph / CodeQL / Joern、Codex / OpenCode / Claude Code、sapper-v2、CTF skills，以及首次启动即初始化的干净 PostgreSQL 数据库。
 
+镜像还内置 Kali `wordlists`（`/usr/share/wordlists` 下的 rockyou、dirb、dirbuster、wfuzz 等常用字典）和 `hydra`、`john`、`hashcat`、`dirsearch`。完整 SecLists 体积接近 2GB，未默认打包；需要时可在容器内自行安装。
+
 ## 1. 前置条件
 
 - Docker 24+，建议预留 25GB 以上磁盘空间；镜像约 9.6GB，解压和构建缓存需要额外空间。
@@ -20,7 +22,7 @@ git checkout feat/code-audit
 
 docker build --pull \
   -f Dockerfile.kali-audit \
-  -t artex-kali-audit:feat-code-audit-v3 \
+  -t artex-kali-audit:feat-code-audit-v4 \
   .
 ```
 
@@ -29,7 +31,7 @@ docker build --pull \
 ```bash
 DOCKER_BUILDKIT=0 docker build \
   -f Dockerfile.kali-audit \
-  -t artex-kali-audit:feat-code-audit-v3 \
+  -t artex-kali-audit:feat-code-audit-v4 \
   .
 ```
 
@@ -37,7 +39,7 @@ PowerShell 写法：
 
 ```powershell
 $env:DOCKER_BUILDKIT = "0"
-docker build -f Dockerfile.kali-audit -t artex-kali-audit:feat-code-audit-v3 .
+docker build -f Dockerfile.kali-audit -t artex-kali-audit:feat-code-audit-v4 .
 ```
 
 常用构建参数：
@@ -45,7 +47,7 @@ docker build -f Dockerfile.kali-audit -t artex-kali-audit:feat-code-audit-v3 .
 ```bash
 docker build \
   -f Dockerfile.kali-audit \
-  -t artex-kali-audit:feat-code-audit-v3 \
+  -t artex-kali-audit:feat-code-audit-v4 \
   --build-arg NPM_REGISTRY=https://registry.npmjs.org \
   --build-arg GOPROXY=https://proxy.golang.org,direct \
   --build-arg GITHUB_PROXY= \
@@ -187,9 +189,41 @@ docker compose -f docker-compose.kali-audit.yml exec artex-kali-audit opencode -
 
 高权限 worker 会启用外部 CLI 自带的 Bash、文件、网络与本地工具能力。ARTEX 不为它提供额外沙箱、凭据隔离或动作级审计；只应在可信目标、可信登录态和接受审计风险时使用。
 
-## 6. CTF skills
+## 6. CTF / security skills
 
-镜像内置：
+### ARTEX 原生 Skill（`/app/skills`）
+
+镜像内置 54 个 ARTEX 原生 Skill，来源与固定 commit 见 [`skills/THIRD_PARTY_SKILLS.md`](../skills/THIRD_PARTY_SKILLS.md)。核心分组：
+
+- **递进线索链**：`progressive-web-clue-chain`、`brainstorming`
+- **CTF 总控与分类**：`ctf-super-hub`、`ctf-methodology`、`ctf-web`、`ctf-pwn`、`ctf-reverse`、`ctf-crypto`、`ctf-forensics`、`ctf-ai-ml`、`ctf-malware`、`ctf-misc`、`ctf-osint`、`ctf-writeup`
+- **Web/API 深度技巧**：SQLi、XSS、SSTI、SSRF、IDOR、JWT、OAuth、账户接管、上传、路径穿越、命令注入、CSRF、反序列化、请求走私、Host Header、XXE、WebSocket、GraphQL、BOLA、认证、业务逻辑、竞态、限速绕过、Web/API checklist
+- **阶段化渗透与报告**：`pentest-engagement-planner`、`pentest-recon-osint`、`pentest-web-app-attacker`、`pentest-priv-escalation`、`pentest-report-generator`
+- **Agent 方法论**：`security-agent-patterns`、`security-agent-landscape`
+
+默认阶段启用：
+
+| Agent / 阶段 | 默认可见 Skill |
+|---|---|
+| planner | CTF 总控/方法论、递进线索链、Agent 方法论、PTES 规划/侦察/Web/提权 |
+| worker | CTF 分类、Web/API 深度技巧、递进线索链、Agent 方法论、PTES 执行相关 Skill |
+| pentest | 全部安全 Skill |
+| reporter | `pentest-report-generator`、`ctf-writeup` |
+| goals | `ctf-super-hub`、`pentest-engagement-planner` |
+| mainagent / auto | CTF 总控与 Agent 方法论入口 |
+
+`playwright-cli` 与 `scopesentry` 仍保持默认隐藏，需在系统 Skill 页按需启用。重建时运行 `scripts/import-security-skills.sh` 会从固定 commit 重新导入第三方 Skill。
+
+验证：
+
+```bash
+docker compose -f docker-compose.kali-audit.yml exec artex-kali-audit \
+  bash -lc 'find /app/skills -mindepth 2 -maxdepth 2 -name SKILL.md | wc -l'
+```
+
+### Codex / OpenCode worker skills
+
+镜像同时内置：
 
 - `ctf-skills`：12 个分类 skill，安装到 `/root/.agents/skills`。
 - `ctf-super-hub`：固定 commit 保存到 `/opt/ctf-super-hub`，首次启动复制到 `/root/.codex/skills` 和 `/root/.config/opencode/skills`。
@@ -237,6 +271,13 @@ sapper auto --skip-permissions --verify
 SAPPER_MODEL=your-model sapper auto --skip-permissions
 ```
 
+### ARTEX 原生复杂链路与反死循环
+
+- **链路综合**：ARTEX planner 会把 JS/路由/隐藏 API 等前端线索与鉴权、上传、SSRF、文件读写、RCE 等后端原语关联；组合步骤通过 `parent_ids` 引用多个事实，表示必须组合利用。
+- **失败复盘**：blocked/exhausted 意图必须先查看 worker trace，再派“接续下一步/换 payload/换入口/换权限边界”的新意图；同一方向连续两次失败后必须转向本质不同的链路或资产。
+- **意图去重**：`add_intent` 会拒绝 active 重复和原样重派已结束意图，避免换措辞循环执行同一方向。
+- **分步执行**：worker 确认中间原语后立即写回具体桥接信息（endpoint、请求体、cookie/token、用户 ID、文件名、服务端路径），由 planner 综合多个事实派发下一跳。
+
 完整命令、图模型和安全注意事项见 [`docker/kali-audit/sapper-v2/README.zh-CN.md`](../docker/kali-audit/sapper-v2/README.zh-CN.md)。
 
 ## 8. 导入与导出镜像
@@ -244,17 +285,17 @@ SAPPER_MODEL=your-model sapper auto --skip-permissions
 导出：
 
 ```bash
-docker save artex-kali-audit:feat-code-audit-v3 \
-  -o artex-kali-audit-feat-code-audit-v3.tar
+docker save artex-kali-audit:feat-code-audit-v4 \
+  -o artex-kali-audit-feat-code-audit-v4.tar
 
-sha256sum artex-kali-audit-feat-code-audit-v3.tar \
-  > artex-kali-audit-feat-code-audit-v3.tar.sha256
+sha256sum artex-kali-audit-feat-code-audit-v4.tar \
+  > artex-kali-audit-feat-code-audit-v4.tar.sha256
 ```
 
 导入：
 
 ```bash
-docker load -i artex-kali-audit-feat-code-audit-v3.tar
+docker load -i artex-kali-audit-feat-code-audit-v4.tar
 docker compose -f docker-compose.kali-audit.yml up -d
 ```
 
@@ -268,7 +309,7 @@ docker run -d --name artex-kali-audit \
   -v artex-pgdata-clean:/var/lib/postgresql/data \
   -v "$PWD/workspaces:/workspaces" \
   --restart unless-stopped \
-  artex-kali-audit:feat-code-audit-v3
+  artex-kali-audit:feat-code-audit-v4
 ```
 
 ## 9. 重置干净数据库

@@ -112,3 +112,6 @@ Re-run the exporter and update this README whenever the source commit changes.
 - Odin rule languages that normalize to JavaScript (`nodejs`, `js`, `node`,
   etc.) intentionally apply to both JavaScript and TypeScript; `OdinRulesFor`
   expands them to TypeScript. The current source tags them `nodejs`.
+- Odin rules carry `languagePatterns` and `sourceFile` in the JSON; the Go
+  `OdinRule` type preserves both (asserted by `registry_test.go`) so prompts
+  can re-verify pattern-evidence sites against the original rule intent.

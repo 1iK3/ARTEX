@@ -28985,5 +28985,22 @@
         ]
       }
     ]
-  }
+  },
+  "pattern_checks": [
+    {
+      "id": "proto-pollution-forin-merge",
+      "cwe": "CWE-1321",
+      "name": "for..in 递归合并原型污染",
+      "language": "javascript",
+      "description": "同函数内 for..in 递归写 target[key] 且无 __proto__/constructor/prototype 过滤：JSON.parse 等来源的自有可枚举 __proto__ 键会被递归合并进 Object.prototype（污染可达即 confirmed，勿以『__proto__ 不可枚举』误反驳）",
+      "for_in_pattern": "for\\s*\\(\\s*(?:const|let|var)?\\s*([A-Za-z_$][A-Za-z0-9_$]*)\\s+in\\s+",
+      "index_access_pattern": "\\[\\s*$VAR\\s*\\]",
+      "filter_terms": [
+        "__proto__",
+        "constructor",
+        "prototype"
+      ],
+      "window_lines": 40
+    }
+  ]
 }
