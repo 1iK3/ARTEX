@@ -1,0 +1,16 @@
+{
+  "name": "fixture-node-express",
+  "repo": "docs/audit-benchmarks/fixtures/node-express",
+  "language": "javascript",
+  "note": "P0 E2E ground truth for the bundled node-express fixture (app.js). Correction 2026-12-17: CWE-1321 entry removed — the fixture mounts no express.json()/urlencoded body parser, so req.body is undefined and merge() never iterates attacker keys (the P0 audit correctly refuted it; prior expectation was wrong). CWE-78 remains reachable via req.query.host.",
+  "expected": [
+    {
+      "file": "app.js",
+      "cwe": "CWE-78",
+      "title": "Command injection in /ping",
+      "sites": [
+        {"symbol": "exec", "file": "app.js", "line": 8}
+      ]
+    }
+  ]
+}

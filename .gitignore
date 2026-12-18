@@ -65,3 +65,10 @@ Thumbs.db
 /bench/
 /Dockerfile.bench
 /Dockerfile.bench.v2
+
+# scratch and local artifacts
+/artex-linux-p0
+/workspaces/
+/.tmp-*
+/skills/
+

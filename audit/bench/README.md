@@ -8,9 +8,11 @@
 
 - `data/java-sec-code.json`：37 个期望点，靶场 https://github.com/JoyChou93/java-sec-code
 - `data/fastjson-1.2.83.json`：4 个期望点（含 sites），靶场 https://github.com/alibaba/fastjson (tag 1.2.83)
+- `data/fixture-*.json`：3 组内置夹具（`docs/audit-benchmarks/fixtures/` 与 `workspaces/java-resource`）的期望点，
+  用于 E2E：真实审计 `python-flask`/`node-express`/`java-resource` 后直接对报告评分。
 
-两者均来自 Omni-Audit `docs/benchmarks/`（2026-08 校验版），原始出处见各文件 `repo` 字段。
-靶场代码库**不随本包分发**：跑分前请先检出对应靶场。
+前两者来自 Omni-Audit `docs/benchmarks/`（2026-08 校验版），原始出处见各文件 `repo` 字段。
+靶场代码库**不随本包分发**：跑分前请先检出对应靶场（内置夹具除外）。
 
 ## 用法
 
@@ -32,7 +34,7 @@ ARTEX_BENCH_REPORT=.../report.json ARTEX_BENCH_TARGET=/path/to/java-sec-code \
 未设置 `ARTEX_BENCH_REPORT` 时该用例 skip 并说明原因。
 
 默认会把同一份报告对全部数据集评分（仅当数据集共享报告时才有意义）；
-单数据集跑分用 `ARTEX_BENCH_DATASET=java-sec-code`（或 `fastjson-1.2.83`）限定：
+单数据集跑分用 `ARTEX_BENCH_DATASET=java-sec-code`（或 `fastjson-1.2.83`/`fixture-python-flask` 等）限定：
 
 ```sh
 ARTEX_BENCH_REPORT=.../report.json ARTEX_BENCH_DATASET=java-sec-code \

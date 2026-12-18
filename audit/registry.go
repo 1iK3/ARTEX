@@ -9,7 +9,10 @@ import (
 )
 
 // registryJSON is generated from Omni-Audit by
-// Omni-Audit/scripts/export-artex-audit-data.mts. Do not hand-edit.
+// Omni-Audit/scripts/export-artex-audit-data.mts, with the ARTEX-maintained
+// pattern_checks extension merged in by scripts/merge-pattern-checks.mjs
+// (source of truth: audit/data/pattern-checks.json). Regenerate with both
+// steps; see audit/data/README.md. Do not hand-edit.
 //
 //go:embed data/audit-registry.json
 var registryJSON []byte

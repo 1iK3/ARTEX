@@ -48,22 +48,25 @@ func siteAt(sites []SinkSite, path string, line int) (SinkSite, bool) {
 	return SinkSite{}, false
 }
 
-// TestFixturePrescanPythonFlaskGroundTruth pins the CWE-918 SSRF sink
-// (requests.get@app.py:17) — the E2E checklist item ② anchor for the real
-// sink. The bare `open` CWE-22 sink at app.py:10 is intentionally NOT tagged:
-// its short symbol is generic (genericSinkNames), and a bare `open` has no
-// qualified prefix to make the match precise. Qualified forms (io.open,
-// os.open) ARE tagged — see TestPrescanPythonQualifiedSinkSymbols. The
-// finding-level sink_sites for the E2E run come from the worker report merge
-// (A1 defect grouping), which is independent of prescan tagging.
+// TestFixturePrescanPythonFlaskGroundTruth pins the fixture sink sites the
+// E2E checklist (§11 item ①) depends on: bare builtin open@app.py:10 (Python
+// exception), the send_file registry extension@app.py:11, and the CWE-918
+// SSRF sink requests.get@app.py:17. The import line (:1) must not produce a
+// site, and the GT-1 comment on :6 must not.
 func TestFixturePrescanPythonFlaskGroundTruth(t *testing.T) {
 	result := prescanFixture(t, "python-flask", Python, "CWE-22", "CWE-918")
+	if s, ok := siteAt(result.Sites, "app.py", 10); !ok || s.Symbol != "open" {
+		t.Errorf("missing CWE-22 sink open@app.py:10 (got %+v)", result.Sites)
+	}
+	if s, ok := siteAt(result.Sites, "app.py", 11); !ok || s.Symbol != "send_file" {
+		t.Errorf("missing CWE-22 sink send_file@app.py:11 (got %+v)", result.Sites)
+	}
 	if s, ok := siteAt(result.Sites, "app.py", 17); !ok || s.Symbol != "requests.get" {
 		t.Errorf("missing CWE-918 sink requests.get@app.py:17 (got %+v)", result.Sites)
 	}
 	for _, site := range result.Sites {
-		if site.CWE == "CWE-22" {
-			t.Errorf("unexpected CWE-22 site %+v: bare open is generic-skipped by design", site)
+		if site.Line == 1 || site.Line == 6 {
+			t.Errorf("noise site on declaration/comment line %d: %+v", site.Line, site)
 		}
 	}
 }
@@ -87,8 +90,8 @@ func TestFixturePrescanNodeExpressGroundTruth(t *testing.T) {
 // (UserController.java:16) and the CWE-78 exec site at the real statement
 // (:25, receiver Runtime.getRuntime) — E2E items ②/③ and the 2026-12-17
 // ground-truth review (exec without shell stays refuted). Comment-line noise
-// sites (exec in the GT-2 note at :20-:22) are expected prescan behavior and
-// tracked as a P1 tuning item (per-language comment stripping).
+// (the GT-2 note on :20-:22) is now stripped by the source masker, so the
+// real statement must be the only CWE-78 site.
 func TestFixturePrescanJavaSpringGroundTruth(t *testing.T) {
 	result := prescanFixture(t, "java-spring", Java, "CWE-89", "CWE-78")
 	rel := "src/main/java/com/example/UserController.java"
@@ -97,5 +100,10 @@ func TestFixturePrescanJavaSpringGroundTruth(t *testing.T) {
 	}
 	if s, ok := siteAt(result.Sites, rel, 25); !ok || s.Symbol != "exec" || s.Receiver != "Runtime.getRuntime" {
 		t.Errorf("missing CWE-78 sink exec@%s:25 (receiver Runtime.getRuntime) (got %+v)", rel, result.Sites)
+	}
+	for _, site := range result.Sites {
+		if site.CWE == "CWE-78" && site.Line != 25 {
+			t.Errorf("comment-line noise must be stripped, got CWE-78 site %+v", site)
+		}
 	}
 }

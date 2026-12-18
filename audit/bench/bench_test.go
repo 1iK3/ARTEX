@@ -34,7 +34,8 @@ func TestBenchGroundTruth(t *testing.T) {
 	}
 	reportPath = expandHome(reportPath)
 
-	for _, name := range []string{"java-sec-code.json", "fastjson-1.2.83.json"} {
+	for _, name := range []string{"java-sec-code.json", "fastjson-1.2.83.json",
+		"fixture-python-flask.json", "fixture-node-express.json", "fixture-java-resource.json"} {
 		if dataset := os.Getenv(BenchRunnerDataset); dataset != "" && strings.TrimSuffix(name, ".json") != dataset {
 			continue
 		}

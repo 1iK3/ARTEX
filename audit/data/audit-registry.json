@@ -1,5 +1,5 @@
 {
-  "source": "Omni-Audit@f439e2d",
+  "source": "Omni-Audit@26dbbba",
   "cwe": [
     {
       "id": "CWE-89",
@@ -7466,6 +7466,54 @@
         "symbol": "django.core.files.storage.FileSystemStorage.save",
         "kind": "sink",
         "description": "Django file storage save (path traversal in filename)"
+      },
+      {
+        "cweId": "CWE-22",
+        "symbol": "send_file",
+        "kind": "sink",
+        "description": "Flask/Werkzeug file download (user-controlled path)"
+      },
+      {
+        "cweId": "CWE-22",
+        "symbol": "flask.send_file",
+        "kind": "sink",
+        "description": "Flask send_file with user-controlled path"
+      },
+      {
+        "cweId": "CWE-22",
+        "symbol": "send_from_directory",
+        "kind": "sink",
+        "description": "Flask directory download helper (verify path handling)"
+      },
+      {
+        "cweId": "CWE-22",
+        "symbol": "flask.send_from_directory",
+        "kind": "sink",
+        "description": "Flask send_from_directory path handling"
+      },
+      {
+        "cweId": "CWE-22",
+        "symbol": "werkzeug.utils.send_file",
+        "kind": "sink",
+        "description": "Werkzeug send_file (Flask family)"
+      },
+      {
+        "cweId": "CWE-22",
+        "symbol": "FileResponse",
+        "kind": "sink",
+        "description": "Starlette/Django FileResponse with user-controlled path"
+      },
+      {
+        "cweId": "CWE-22",
+        "symbol": "starlette.responses.FileResponse",
+        "kind": "sink",
+        "description": "Starlette FileResponse (user-controlled path)"
+      },
+      {
+        "cweId": "CWE-22",
+        "symbol": "django.http.FileResponse",
+        "kind": "sink",
+        "description": "Django FileResponse (user-controlled path)"
       },
       {
         "cweId": "CWE-22",

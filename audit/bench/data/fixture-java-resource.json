@@ -1,0 +1,16 @@
+{
+  "name": "fixture-java-resource",
+  "repo": "workspaces/java-resource",
+  "language": "java",
+  "note": "P0 E2E ground truth for the java classpath-resource fixture (S4D deep-dive target).",
+  "expected": [
+    {
+      "file": "ResourceController.java",
+      "cwe": "CWE-22",
+      "title": "Classpath resource read with user-controlled name",
+      "sites": [
+        {"symbol": "getResourceAsStream", "file": "ResourceController.java", "line": 17}
+      ]
+    }
+  ]
+}

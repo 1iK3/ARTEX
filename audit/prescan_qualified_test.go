@@ -37,8 +37,9 @@ func TestQualifiedSinkSymbol(t *testing.T) {
 }
 
 // TestPrescanPythonQualifiedSinkSymbols pins the generic-skip fallback
-// end-to-end: qualified forms (io.open, os.open) produce sites, bare `open`
-// stays noise-skipped.
+// end-to-end: qualified forms (io.open, os.open) produce sites, and the bare
+// builtin open() is kept for Python (high-signal CWE-22 sink by design — see
+// pythonBareOpenKept). The import line is a declaration and is filtered.
 func TestPrescanPythonQualifiedSinkSymbols(t *testing.T) {
 	root := t.TempDir()
 	writeAuditTestFile(t, filepath.Join(root, "app.py"), `import io, os
@@ -55,17 +56,20 @@ g = os.open(path, os.O_RDONLY)
 	if err != nil {
 		t.Fatalf("Prescan: %v", err)
 	}
-	bySymbol := map[string]bool{}
+	bySymbol := map[string]SinkSite{}
 	for _, site := range result.Sites {
-		bySymbol[site.Symbol] = true
+		bySymbol[site.Symbol] = site
 	}
-	if !bySymbol["io.open"] {
+	if _, ok := bySymbol["io.open"]; !ok {
 		t.Errorf("sites = %+v, want io.open site (qualified fallback)", result.Sites)
 	}
-	if !bySymbol["os.open"] {
+	if _, ok := bySymbol["os.open"]; !ok {
 		t.Errorf("sites = %+v, want os.open site (qualified fallback)", result.Sites)
 	}
-	if bySymbol["open"] {
-		t.Errorf("sites = %+v, bare open must stay generic-skipped", result.Sites)
+	if site, ok := bySymbol["open"]; !ok || site.Line != 4 {
+		t.Errorf("sites = %+v, want bare open site on line 4 (Python builtin exception)", result.Sites)
+	}
+	if len(result.Sites) != 3 {
+		t.Errorf("sites = %+v, want exactly 3 (io.open, open, os.open)", result.Sites)
 	}
 }

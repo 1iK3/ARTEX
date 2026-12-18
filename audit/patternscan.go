@@ -98,7 +98,7 @@ func buildPrescanPatternChecks(plan Plan, reg Registry) (map[string][]prescanPat
 // appends matching sites. It is a supplementary pass: oversized files are
 // skipped rather than buffered, and every emitted site is a hypothesis for the
 // worker to verify, never a confirmed finding.
-func scanPatternChecks(path, relSlash string, checks []prescanPatternCheck, maxSites int, seenSites map[string]struct{}, siteCounts map[string]int, siteCapSeen map[string]struct{}, sites *[]SinkSite) error {
+func scanPatternChecks(path, relSlash string, checks []prescanPatternCheck, maxSites int, seenSites map[string]struct{}, siteCounts map[string]int, siteCapSeen map[string]struct{}, sites *[]SinkSite, masker *sourceMasker) error {
 	info, err := os.Stat(path)
 	if err != nil {
 		return fmt.Errorf("stat pattern source file %s: %w", relSlash, err)
@@ -111,7 +111,11 @@ func scanPatternChecks(path, relSlash string, checks []prescanPatternCheck, maxS
 		return fmt.Errorf("read pattern source file %s: %w", relSlash, err)
 	}
 	lines := strings.Split(string(data), "\n")
+	masked := make([]string, len(lines))
 	for i, line := range lines {
+		masked[i] = masker.mask(line)
+	}
+	for i, line := range masked {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
@@ -133,7 +137,7 @@ func scanPatternChecks(path, relSlash string, checks []prescanPatternCheck, maxS
 				siteCapSeen[countKey] = struct{}{}
 				continue
 			}
-			access, filter := patternWindowHas(lines, i, check.window, indexRe, check.check.FilterTerms)
+			access, filter := patternWindowHas(masked, i, check.window, indexRe, check.check.FilterTerms)
 			if !access || filter {
 				continue
 			}

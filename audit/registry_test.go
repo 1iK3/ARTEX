@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-const wantRegistrySource = "Omni-Audit@f439e2d"
+const wantRegistrySource = "Omni-Audit@26dbbba"
 
 func mustLoadRegistry(t *testing.T) Registry {
 	t.Helper()

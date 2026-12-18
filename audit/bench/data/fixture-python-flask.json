@@ -1,0 +1,24 @@
+{
+  "name": "fixture-python-flask",
+  "repo": "docs/audit-benchmarks/fixtures/python-flask",
+  "language": "python",
+  "note": "P0 E2E ground truth for the bundled python-flask fixture (app.py). Correction 2026-12-17: CWE-22 sites reduced to the registry sink open@10 — send_file@11 is not an upstream Omni-Audit sink (flask send_file absent from python-sinks.ts) and the single P0 finding correctly anchors at open(); the trace still records send_file@11. Defect grouping verified: one CWE-22 finding, not two.",
+  "expected": [
+    {
+      "file": "app.py",
+      "cwe": "CWE-22",
+      "title": "Path traversal in download endpoint",
+      "sites": [
+        {"symbol": "open", "file": "app.py", "line": 10}
+      ]
+    },
+    {
+      "file": "app.py",
+      "cwe": "CWE-918",
+      "title": "SSRF via requests.get",
+      "sites": [
+        {"symbol": "requests.get", "file": "app.py", "line": 17}
+      ]
+    }
+  ]
+}

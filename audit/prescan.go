@@ -172,6 +172,10 @@ func Prescan(root string, profile Profile, plan Plan, reg Registry, limits Presc
 
 	err = walkSourceTree(root, limits.IncludeTests, limits.IncludeVendor, func(path, relSlash string) error {
 		language := languageForFile(relSlash)
+		// The symbol pass blanks comments and strings; the pattern pass blanks
+		// comments only, so quoted guard sentinels ("__proto__") keep working.
+		symbolMasker := newSourceMasker(language)
+		patternMasker := newCommentOnlySourceMasker(language)
 		languageMatchers := byLanguage[language]
 		languagePatternChecks := byPatternLanguage[language]
 		if len(languageMatchers) == 0 && len(languagePatternChecks) == 0 {
@@ -196,12 +200,12 @@ func Prescan(root string, profile Profile, plan Plan, reg Registry, limits Presc
 			return nil
 		}
 		if len(languageMatchers) > 0 {
-			if err := scanSourceFile(path, relSlash, languageMatchers, maxSites, seenSites, siteCounts, siteCapSeen, &result.Sites, &result.Stats); err != nil {
+			if err := scanSourceFile(path, relSlash, languageMatchers, maxSites, seenSites, siteCounts, siteCapSeen, &result.Sites, &result.Stats, symbolMasker); err != nil {
 				return err
 			}
 		}
 		if len(languagePatternChecks) > 0 {
-			return scanPatternChecks(path, relSlash, languagePatternChecks, maxSites, seenSites, siteCounts, siteCapSeen, &result.Sites)
+			return scanPatternChecks(path, relSlash, languagePatternChecks, maxSites, seenSites, siteCounts, siteCapSeen, &result.Sites, patternMasker)
 		}
 		return nil
 	})
@@ -282,6 +286,14 @@ func buildPrescanMatchers(plan Plan, reg Registry) ([]prescanMatcher, []string, 
 					// io.open, os.path.join) is precise enough to keep.
 					if full := qualifiedSinkSymbol(definition.Symbol); full != "" {
 						symbol, ok = full, true
+					} else if pythonBareOpenKept(language, definition.Symbol) {
+						// Python builtin open() is a high-signal file-access
+						// sink by itself (open("uploads/"+name, "rb") is the
+						// canonical CWE-22 entry point), while for other
+						// languages a bare "open" is usually a generic object
+						// method. Qualified variants (io.open, os.open) are
+						// already kept above.
+						symbol, ok = definition.Symbol, true
 					} else {
 						skippedSymbols[definition.Symbol] = struct{}{}
 						continue
@@ -314,6 +326,29 @@ func buildPrescanMatchers(plan Plan, reg Registry) ([]prescanMatcher, []string, 
 		}
 	}
 	return matchers, truncated, len(skippedSymbols), nil
+}
+
+// isDeclarationLine reports whether a (masked) source line is a declaration
+// or import rather than an executable statement. Import/from/using/package/
+// #include lines name symbols without calling them, so they must not produce
+// sink sites. A dynamic JS import("...") is a call and starts with "import(",
+// which does not match these prefixes.
+func isDeclarationLine(line string) bool {
+	trimmed := strings.TrimLeft(line, " \t")
+	for _, prefix := range []string{"import ", "import\t", "from ", "from\t", "using ", "using\t", "package ", "package\t", "#include"} {
+		if strings.HasPrefix(trimmed, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// pythonBareOpenKept reports whether a generic short symbol is worth keeping
+// for Python. Builtin open() is a high-signal file-access sink in Python
+// (open("uploads/" + name, "rb") is the canonical CWE-22 entry point), whereas
+// for other languages a bare "open" is usually a generic object method.
+func pythonBareOpenKept(language, symbol string) bool {
+	return strings.EqualFold(language, Python) && strings.EqualFold(strings.TrimSpace(symbol), "open")
 }
 
 func shortSinkSymbol(raw string) (string, bool) {
@@ -366,7 +401,7 @@ func isMinifiedPath(relSlash string) bool {
 		strings.HasSuffix(base, ".bundle.ts")
 }
 
-func scanSourceFile(path, relSlash string, matchers []prescanMatcher, maxSites int, seenSites map[string]struct{}, siteCounts map[string]int, siteCapSeen map[string]struct{}, sites *[]SinkSite, stats *PrescanStats) error {
+func scanSourceFile(path, relSlash string, matchers []prescanMatcher, maxSites int, seenSites map[string]struct{}, siteCounts map[string]int, siteCapSeen map[string]struct{}, sites *[]SinkSite, stats *PrescanStats, masker *sourceMasker) error {
 	file, err := os.Open(path)
 	if err != nil {
 		return fmt.Errorf("open source file %s: %w", relSlash, err)
@@ -416,7 +451,15 @@ func scanSourceFile(path, relSlash string, matchers []prescanMatcher, maxSites i
 		if len(line) > 0 && line[len(line)-1] == '\r' {
 			line = line[:len(line)-1]
 		}
-		scanPrescanLine(string(line), lineNumber, relSlash, matchers, maxSites, seenSites, siteCounts, siteCapSeen, sites)
+		// Comment and string-literal noise is blanked (offsets preserved) so
+		// symbol matches land only on real code.
+		maskedLine := masker.mask(string(line))
+		// Declaration lines (import/from/using/package/#include) name symbols
+		// without calling them; matching them would make every imported sink
+		// show up as a planned site.
+		if !isDeclarationLine(maskedLine) {
+			scanPrescanLine(maskedLine, lineNumber, relSlash, matchers, maxSites, seenSites, siteCounts, siteCapSeen, sites)
+		}
 		if errors.Is(readErr, io.EOF) {
 			break
 		}
