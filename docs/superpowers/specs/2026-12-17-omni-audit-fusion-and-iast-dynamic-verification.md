@@ -475,10 +475,12 @@ server/verifier（新编排，复用 audit_deps 接口）
 3. CI/webhook 出口（stevenAthompson 蓝图）：暂不排期，P1 完成后复评。
 4. 组件级台账/无源码审计（CodeScan javadeps 移植）：暂不排期，P1 完成后复评。
 
-**P1 数据质量三件套（2026-12-18 启动，详见 §11 后续小节）**：
-- **P1-A 注册表/站点覆盖**：`send_file`/`send_from_directory`（Flask/Starlette 族，CWE-22）补入 python sinks 注册表（与 Omni-Audit 上游对齐）；Python 裸 `open` 站点策略再评估（现状：泛型跳过，`io.open`/`os.open` 限定形式已覆盖；决策：保持跳过并在文档记录理由，避免噪声回归）；注释/字符串噪声站点（Java 注释中 `exec`、python 路由串 `"fetch"`）→ 按语言注释/字符串语法剥离或"注释行嫌疑"降权。
-- **P1-B 意图分析器鲁棒性**：`invalid intent JSON: unexpected EOF`（round 偶发）→ 修复后确定性回退（用上轮意图或 seed 派生意图），不空转本轮；提示词层加固（intent_analyst 提示词要求闭合 JSON）。
-- **P1-C 标注口径字段**：报告 finding 层新增 `cwe_semantics`（"标注口径"：strict CWE 语义）字段，引擎判定不变；`audit/bench/README.md` 记录 CWE-78 分歧口径（strict：参数注入类仍按 CWE-78 标注，仅报告标注差异）。
+**P1 数据质量三件套（2026-12-18，已全部实施完成）**：
+- **P1-A 注册表/站点覆盖（已完成，`f3f9b10`）**：`send_file`/`send_from_directory`/`FileResponse` 族（8 条，CWE-22）补入 python sinks 注册表（Omni-Audit 侧提交 `26dbbba`，ARTEX 注册表重生成 `Omni-Audit@26dbbba`）；`pattern_checks` 段改为独立真源 `audit/data/pattern-checks.json` + `scripts/merge-pattern-checks.mjs`（导出不再丢段）；**Python 裸 `open` 策略变更**：保留为 CWE-22 站点（安全下载/上传/文件读取处理器是经典 CWE-22 入口，且 E2E 站点锚定需要；其他语言仍按泛型跳过，防噪声回归）——与本节早前"保持跳过"的初步判断相反，理由已记录于代码注释与提交；**注释/字符串噪声剥离**：新增 `audit/sourcenoise.go` 按语言语法掩码注释/字符串（字节偏移保持，块注释跨行携带），prescan 行级掩码 + 声明行过滤，pattern 检查用注释-only 掩码（保留 `"__proto__"` 等守卫字符串）；修复 E2E 发现的 Java 注释 `exec` 与 python 路由串 `"fetch"` 假站点。
+- **P1-B 意图分析器鲁棒性（已完成，`b5cec6d`）**：`invalid intent JSON: unexpected EOF` → 新增 `salvageIntentAnalysis` 确定性恢复（brace/string 感知扫描 `"intents"` 数组、重建完整意图对象文档），先 salvage 再 repair，避免空转；repair 轮 token 上限放宽至 4096；provenance 记录 `salvaged=true`。单测：truncation/fence/无键/空/无完整对象 6 例 + 集成 1 例。
+- **P1-C 标注口径字段（已完成，`b5cec6d`）**：报告 JSON 顶层新增 `cwe_semantics`（严格 CWE 语义声明：CWE-78 仅经 shell 求值的命令注入；参数注入保留证据与严重度但不计 CWE-78；引擎检测不变）+ MD 附录"CWE 口径"行；`audit/bench/README.md` 记录同一口径与站点行匹配语义。选择报告层字段（而非 finding 层）的理由：finding 级语义分类需逐条证据推理，属于引擎判定变更范围；报告层字段即可让基准/复核共用同一口径。
+
+**P1 实施记录**（2026-12-18，验证：`go test ./...` 全包通过、`go vet` 干净、gofmt 干净、`go build ./...` 通过）：`f3f9b10` P1-A（+ `321f30c` fix(audit): dispatch S4D site deep dives even when gates pass）；`b5cec6d` P1-B+P1-C。
 
 ---
 
