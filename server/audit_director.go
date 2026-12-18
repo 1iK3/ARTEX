@@ -961,7 +961,7 @@ func (d *AuditDirector) maybeCompleteAudit(t *Task, session *db.AuditSession) {
 		}
 	}
 
-	if !gatesPassed && !atMaxRounds && phaseIntentCounts[audit.PhaseDetect] > 0 {
+	if !atMaxRounds && phaseIntentCounts[audit.PhaseDetect] > 0 {
 		dispatched, dispatchErr := d.dispatchAuditSiteDeepDives(t, session, intents, rows)
 		if dispatchErr != nil {
 			log.Printf("[audit] task %s 派发站点深挖意图失败: %v", t.ID, dispatchErr)
