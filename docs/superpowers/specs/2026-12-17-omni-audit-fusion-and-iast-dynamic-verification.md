@@ -469,11 +469,16 @@ server/verifier（新编排，复用 audit_deps 接口）
 - **E2E 恢复插曲（12-18 01:05）**：合并修复二进制换入重启后，新建任务 117 长期停在 `created`（无 audit_sessions 行）。定位：**在 WSL 活库上跑 `go test ./db/` 污染了共享数据库**——测试套件删除了持久化的默认 LLM 配置（settings 中 llm 配置行），重启后引擎报 `no LLM provider configured — engine idle`，`admitTaskWhen` 将一切任务排队（"已排队：当前没有可运行的 LLM 配置，配置恢复后自动开始"，goals.go:214-215）；测试遗留的 4 个空名 pentest 任务（"worker config normalization"/"order-1797525180853121286-*"）也混入队列。处置：API 删除遗留任务 + `POST /api/llm` 恢复默认 provider（anthropic/deepseek-flash[1m]@api.deepseek.com/anthropic）→ FIFO 泵自动准入，任务 117 恢复执行。**教训（P1 基建，已落地）**：db 单测必须使用专用测试库——`db.testDSN` 与 `server.newManagerForTest` 现对 DSN 库名为 `artex` 的活库直接 skip 并提示改用 `.../artex_test`（提交 87bd106）；已用 `artex_test` 独立库复跑 `TestDefectMerge*` 三测全 PASS、活库三测全 SKIP 验证守卫。
 - **合并修复生产验证（任务 117，12-18 01:09 起，约 30min 完成）**：python-flask 重跑，会话状态 **done**（非 done_with_gaps；Gate-Engine success_rate=1.0、38 jobs、codeql/joern 均 1.0）；CWE-22 **单 finding**（confirmed 0.95，app.py:10，sink_sites=[download@10]——本轮 worker 仅上报一次，合并路径已由 PG 单测覆盖）；CWE-918 confirmed 0.95。bench：**fixture-python-flask TP=2 FP=2 FN=0 P=50% R=100% F1=66.67%**（FP 为演示加固类附加 finding 862/400）。合并修复（cf4fcd0）经单测+生产双轨验证，E2E 验收清单 ①③⑤ 完成，P0 全部闭环。
 
-**开放问题**（待用户拍板）：
-1. P1-2（IAST MVP）是否本期启动？还是先完成 P0-1..P0-4（约 2 周）再立项？
-2. 动态验证的默认审批粒度：任务级开关 + 单条确认（推荐），还是全自动跑（不推荐）？
-3. 是否需要 CI/webhook 出口（stevenAthompson 蓝图）作为下一迭代？
-4. 是否引入组件级台账/无源码审计（CodeScan javadeps 移植）纳入下期？
+**开放问题**（已决策，2026-12-18 用户确认"3 都按你的建议来"）：
+1. ✅ **IAST MVP 不本期启动**：先完成 **P1 数据质量三件套**（① 注册表/站点覆盖补齐：Flask `send_file` 等补入、Python 裸 `open` 策略再评估、注释/字符串噪声剥离或降权；② LLM 意图分析器鲁棒性：`invalid intent JSON` 确定性回退 + 提示词加固；③ 报告层"标注口径"字段 + 基准口径对齐），完成后再立项 IAST MVP。
+2. ✅ **动态验证默认审批粒度 = 任务级开关 + 单条确认**（推荐项；不采用全自动跑）。写入 IAST MVP 设计前置约束。
+3. CI/webhook 出口（stevenAthompson 蓝图）：暂不排期，P1 完成后复评。
+4. 组件级台账/无源码审计（CodeScan javadeps 移植）：暂不排期，P1 完成后复评。
+
+**P1 数据质量三件套（2026-12-18 启动，详见 §11 后续小节）**：
+- **P1-A 注册表/站点覆盖**：`send_file`/`send_from_directory`（Flask/Starlette 族，CWE-22）补入 python sinks 注册表（与 Omni-Audit 上游对齐）；Python 裸 `open` 站点策略再评估（现状：泛型跳过，`io.open`/`os.open` 限定形式已覆盖；决策：保持跳过并在文档记录理由，避免噪声回归）；注释/字符串噪声站点（Java 注释中 `exec`、python 路由串 `"fetch"`）→ 按语言注释/字符串语法剥离或"注释行嫌疑"降权。
+- **P1-B 意图分析器鲁棒性**：`invalid intent JSON: unexpected EOF`（round 偶发）→ 修复后确定性回退（用上轮意图或 seed 派生意图），不空转本轮；提示词层加固（intent_analyst 提示词要求闭合 JSON）。
+- **P1-C 标注口径字段**：报告 finding 层新增 `cwe_semantics`（"标注口径"：strict CWE 语义）字段，引擎判定不变；`audit/bench/README.md` 记录 CWE-78 分歧口径（strict：参数注入类仍按 CWE-78 标注，仅报告标注差异）。
 
 ---
 
