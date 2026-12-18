@@ -48,3 +48,15 @@ ARTEX_BENCH_REPORT=.../report.json ARTEX_BENCH_DATASET=java-sec-code \
 - 同一期望点可被多个 finding 命中（同文件同 CWE 的多 sink 实例均算真阳性）。
 - `tp` = 被覆盖的期望点数；`fp` = 未命中任何期望点的 finding 数；`fn` = 漏报期望点数。
 - 误报/漏报明细输出为 markdown，可直接贴入审计报告附录用于 precision/recall 追踪。
+
+## CWE 口径
+
+与审计报告一致（报告 JSON 顶层 `cwe_semantics` 字段）：**严格 CWE 语义**。
+
+- CWE-78 仅指经由 shell 求值的命令注入（exec/子进程调用参数含 shell 元字符或命令拼接）；
+  仅参数注入（argv 注入、无 shell 求值）**不计为 CWE-78**——期望清单按此标注，
+  报告侧引擎保持原生检测不变，由报告层/本基准的标注口径对齐。
+- 其余 CWE 按 MITRE 定义标注；`cwe_aliases` 只用于归一化（如 JWT 工具 CWE-347 ↔ 798/327/330），不改判定。
+- 判定某一期望点是否需要精确 sink 行：含 `sites` 的期望点要求报告 finding 的
+  `sink.line` 命中其一（其余期望点仅要求同文件同 CWE）。
+

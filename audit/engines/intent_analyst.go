@@ -145,6 +145,9 @@ func (a *IntentAnalyst) Analyze(ctx context.Context, input IntentAnalystInput) (
 		}
 		if attempt > 0 {
 			request.Messages = append(request.Messages, llm.UserText(repairMessage))
+			// Repairs may legitimately produce longer output (e.g. the model
+			// repeating intent lists), so relax the token cap on retries.
+			request.MaxTokens = maxIntentTokensMax
 		}
 		message, _, _, err := a.Provider.Complete(ctx, request)
 		if err != nil {
@@ -152,7 +155,18 @@ func (a *IntentAnalyst) Analyze(ctx context.Context, input IntentAnalystInput) (
 		}
 		raw := strings.TrimSpace(message.Text())
 		lastRaw = raw
+		salvaged := false
 		analysis, err := decodeIntentAnalysis(raw)
+		if err != nil {
+			// Recover usable intents from truncated or lightly malformed output
+			// before asking the model to repair itself.
+			var ok bool
+			analysis, ok = salvageIntentAnalysis(raw)
+			if ok {
+				salvaged = true
+				err = nil
+			}
+		}
 		if err == nil {
 			err = validateIntentAnalysis(analysis, languages, cweNames, allowedEngines)
 		}
@@ -167,6 +181,7 @@ func (a *IntentAnalyst) Analyze(ctx context.Context, input IntentAnalystInput) (
 						"raw_output_hash":    hashText(raw),
 						"recognition_source": "llm",
 						"repair_attempts":    attempt,
+						"salvaged":           salvaged,
 					},
 				}, nil
 			}
@@ -262,6 +277,82 @@ func decodeIntentAnalysis(raw string) (llmIntentAnalysis, error) {
 		return llmIntentAnalysis{}, errors.New("unexpected trailing JSON content")
 	}
 	return analysis, nil
+}
+
+// salvageIntentAnalysis deterministically recovers usable intents from a
+// truncated or lightly malformed LLM output. It locates the "intents" array,
+// collects every syntactically complete top-level object inside it (brace
+// depth and string state aware), and rebuilds a valid document from them.
+// It reports false when nothing usable can be recovered; the caller then
+// falls back to a repair round.
+func salvageIntentAnalysis(raw string) (llmIntentAnalysis, bool) {
+	text := strings.TrimSpace(raw)
+	if text == "" {
+		return llmIntentAnalysis{}, false
+	}
+	if strings.HasPrefix(text, "```") {
+		if end := strings.LastIndex(text, "```"); end > 3 {
+			text = strings.TrimSpace(text[3:end])
+		}
+	}
+	keyIndex := strings.Index(text, `"intents"`)
+	if keyIndex < 0 {
+		return llmIntentAnalysis{}, false
+	}
+	arrayStart := strings.Index(text[keyIndex:], "[")
+	if arrayStart < 0 {
+		return llmIntentAnalysis{}, false
+	}
+	arrayStart += keyIndex
+
+	var objects []string
+	depth := 0
+	inString := false
+	escaped := false
+	objectStart := -1
+	for i := arrayStart + 1; i < len(text); i++ {
+		ch := text[i]
+		switch {
+		case inString:
+			if escaped {
+				escaped = false
+			} else if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				inString = false
+			}
+		case ch == '"':
+			inString = true
+		case ch == '{':
+			if depth == 0 {
+				objectStart = i
+			}
+			depth++
+		case ch == '}':
+			depth--
+			if depth == 0 && objectStart >= 0 {
+				objects = append(objects, text[objectStart:i+1])
+				objectStart = -1
+			}
+		}
+		if depth < 0 {
+			break
+		}
+	}
+	if len(objects) == 0 {
+		return llmIntentAnalysis{}, false
+	}
+	rebuilt := `{"intents":[` + strings.Join(objects, ",") + `]}`
+	var analysis llmIntentAnalysis
+	decoder := json.NewDecoder(bytes.NewReader([]byte(rebuilt)))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&analysis); err != nil {
+		return llmIntentAnalysis{}, false
+	}
+	if len(analysis.Intents) == 0 {
+		return llmIntentAnalysis{}, false
+	}
+	return analysis, true
 }
 
 func validateIntentAnalysis(analysis llmIntentAnalysis, languages []string, cwes map[string]string, engines map[string]struct{}) error {
@@ -477,8 +568,12 @@ func normalizedEngineSet(values []string) map[string]struct{} {
 	return out
 }
 
+// maxIntentTokensMax is the upper clamp applied to repair attempts, which may
+// legitimately need more room than the initial call.
+const maxIntentTokensMax = 4096
+
 func maxIntentTokens(value int) int {
-	if value <= 0 || value > 4096 {
+	if value <= 0 || value > maxIntentTokensMax {
 		return 2048
 	}
 	return value

@@ -285,3 +285,89 @@ func TestIntentAnalystRejectsInvalidIR(t *testing.T) {
 		})
 	}
 }
+
+func TestSalvageIntentAnalysis(t *testing.T) {
+	object := `{"language":"java","cwe":"CWE-434","query_kind":"sink","sinks":[{"pattern":"write","match":"method_call"}]}`
+	tests := []struct {
+		name string
+		raw  string
+		want int // recovered intent count; -1 = must fail
+	}{
+		{
+			name: "truncated mid-array",
+			raw:  `{"intents":[` + object + `,` + object + `]`, // missing final }
+			want: 2,
+		},
+		{
+			name: "truncated mid-second-object",
+			raw:  `{"intents":[` + object + `,{"language":"java","cwe":"CWE-434","query_kind":"sink","sinks":[{"pattern":"wr`,
+			want: 1,
+		},
+		{
+			name: "fence-wrapped truncated",
+			raw:  "```json\n{\"intents\":[" + object + "," + object + "]\n```",
+			want: 2,
+		},
+		{
+			name: "no intents key",
+			raw:  `{"other": 1}`,
+			want: -1,
+		},
+		{
+			name: "empty",
+			raw:  "",
+			want: -1,
+		},
+		{
+			name: "no complete object",
+			raw:  `{"intents":[{"language":"java","cwe":"CWE-434","query_kind":"sink","sinks":[{"pattern":"wri`,
+			want: -1,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			recovered, ok := salvageIntentAnalysis(test.raw)
+			if test.want < 0 {
+				if ok {
+					t.Fatalf("salvage unexpectedly succeeded: %#v", recovered.Intents)
+				}
+				return
+			}
+			if !ok {
+				t.Fatal("salvage failed but usable intents exist")
+			}
+			if len(recovered.Intents) != test.want {
+				t.Fatalf("recovered intents = %d, want %d", len(recovered.Intents), test.want)
+			}
+		})
+	}
+}
+
+func TestIntentAnalystSalvagesTruncatedJSON(t *testing.T) {
+	valid := validIntentAnalystOutput()
+	truncated := valid[:strings.LastIndex(valid, "  ]")] // cut before the array close
+	provider := &fakeIntentAnalystProvider{model: "test-model", outputs: []string{truncated}}
+	analyst := &IntentAnalyst{Provider: provider}
+
+	result, err := analyst.Analyze(context.Background(), IntentAnalystInput{
+		Goal:        "重点看文件上传和 SSRF",
+		Languages:   []string{audit.Java},
+		Registry:    intentAnalystRegistry(),
+		EngineNames: []string{EngineCodeQL, EngineJoern},
+	})
+	if err != nil {
+		t.Fatalf("Analyze with truncated output: %v", err)
+	}
+	if provider.calls != 1 {
+		t.Errorf("provider calls = %d, want 1 (salvage must avoid a repair round)", provider.calls)
+	}
+	if len(result.Intents) != 2 {
+		t.Errorf("intents = %d, want 2", len(result.Intents))
+	}
+	if result.Provenance["salvaged"] != true {
+		t.Errorf("provenance salvaged = %v, want true", result.Provenance["salvaged"])
+	}
+	if result.Provenance["repair_attempts"] != 0 {
+		t.Errorf("repair_attempts = %v, want 0", result.Provenance["repair_attempts"])
+	}
+}

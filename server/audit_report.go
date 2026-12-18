@@ -164,25 +164,26 @@ type auditReportGaps struct {
 }
 
 type auditReportJSON struct {
-	SessionID   int64                       `json:"session_id"`
-	TaskID      int64                       `json:"task_id"`
-	Source      auditReportSource           `json:"source"`
-	Depth       string                      `json:"depth"`
-	Status      string                      `json:"status"`
-	Round       int                         `json:"round"`
-	MaxRounds   int                         `json:"max_rounds"`
-	Scope       auditReportScope            `json:"scope"`
-	Method      []string                    `json:"method"`
-	Risk        auditReportRisk             `json:"risk"`
-	Gates       map[string]audit.GateResult `json:"gates"`
-	Coverage    audit.CoverageCounts        `json:"coverage"`
-	Engines     auditReportEngines          `json:"engines"`
-	Findings    auditReportFindings         `json:"findings"`
-	Phases      []auditReportPhase          `json:"phases"`
-	Hypotheses  []auditReportHypothesis     `json:"hypotheses"`
-	Gaps        auditReportGaps             `json:"gaps"`
-	Limitations []string                    `json:"limitations"`
-	GeneratedAt string                      `json:"generated_at"`
+	SessionID    int64                       `json:"session_id"`
+	TaskID       int64                       `json:"task_id"`
+	Source       auditReportSource           `json:"source"`
+	Depth        string                      `json:"depth"`
+	Status       string                      `json:"status"`
+	Round        int                         `json:"round"`
+	MaxRounds    int                         `json:"max_rounds"`
+	Scope        auditReportScope            `json:"scope"`
+	Method       []string                    `json:"method"`
+	Risk         auditReportRisk             `json:"risk"`
+	Gates        map[string]audit.GateResult `json:"gates"`
+	Coverage     audit.CoverageCounts        `json:"coverage"`
+	Engines      auditReportEngines          `json:"engines"`
+	Findings     auditReportFindings         `json:"findings"`
+	Phases       []auditReportPhase          `json:"phases"`
+	Hypotheses   []auditReportHypothesis     `json:"hypotheses"`
+	Gaps         auditReportGaps             `json:"gaps"`
+	Limitations  []string                    `json:"limitations"`
+	CWESemantics string                      `json:"cwe_semantics"`
+	GeneratedAt  string                      `json:"generated_at"`
 }
 
 // buildAuditReport loads the remaining report inputs (findings, rounds,
@@ -339,7 +340,7 @@ func renderAuditReport(in auditReportInput) (string, json.RawMessage, error) {
 		source: source, findings: findings, categories: categories, phases: phases,
 		hypotheses: hypotheses, engines: engines, coverage: coverage, gates: gates,
 		scope: scope, method: method, risk: risk, gaps: gaps, limitations: limitations,
-		status: status, generatedAt: generatedAt,
+		cweSemantics: auditReportCWESemantics(), status: status, generatedAt: generatedAt,
 	})
 
 	report := auditReportJSON{
@@ -348,7 +349,7 @@ func renderAuditReport(in auditReportInput) (string, json.RawMessage, error) {
 		Status: status, Round: in.Session.Round, MaxRounds: in.Session.MaxRounds,
 		Scope: scope, Method: method, Risk: risk, Gates: gates, Coverage: coverage,
 		Engines: engines, Findings: categories, Phases: phases, Hypotheses: hypotheses,
-		Gaps: gaps, Limitations: limitations,
+		Gaps: gaps, Limitations: limitations, CWESemantics: auditReportCWESemantics(),
 		GeneratedAt: generatedAt.Format(time.RFC3339),
 	}
 	raw, err := json.MarshalIndent(report, "", "  ")
@@ -359,21 +360,22 @@ func renderAuditReport(in auditReportInput) (string, json.RawMessage, error) {
 }
 
 type auditReportMarkdownData struct {
-	source      auditReportSource
-	findings    []auditReportFinding
-	categories  auditReportFindings
-	phases      []auditReportPhase
-	hypotheses  []auditReportHypothesis
-	engines     auditReportEngines
-	coverage    audit.CoverageCounts
-	gates       map[string]audit.GateResult
-	scope       auditReportScope
-	method      []string
-	risk        auditReportRisk
-	gaps        auditReportGaps
-	limitations []string
-	status      string
-	generatedAt time.Time
+	source       auditReportSource
+	findings     []auditReportFinding
+	categories   auditReportFindings
+	phases       []auditReportPhase
+	hypotheses   []auditReportHypothesis
+	engines      auditReportEngines
+	coverage     audit.CoverageCounts
+	gates        map[string]audit.GateResult
+	scope        auditReportScope
+	method       []string
+	risk         auditReportRisk
+	gaps         auditReportGaps
+	limitations  []string
+	cweSemantics string
+	status       string
+	generatedAt  time.Time
 }
 
 func renderAuditMarkdown(in auditReportInput, data auditReportMarkdownData) string {
@@ -578,6 +580,9 @@ func renderAuditMarkdown(in auditReportInput, data auditReportMarkdownData) stri
 	b.WriteString("- 限制：\n")
 	for _, limitation := range data.limitations {
 		fmt.Fprintf(&b, "  - %s\n", inlineMarkdown(limitation))
+	}
+	if data.cweSemantics != "" {
+		fmt.Fprintf(&b, "- CWE 口径：%s\n", inlineMarkdown(data.cweSemantics))
 	}
 	return b.String()
 }
@@ -1153,6 +1158,14 @@ func auditReportLimitations() []string {
 		"M1 审计保持 round=1，多轮聚焦补扫尚未实现；门禁未通过且无剩余可执行候选时生成 done_with_gaps 部分报告。",
 		"引擎查询记录未接入时不可用/不适用，报告只能披露引擎配置与任务计数。",
 	}
+}
+
+// auditReportCWESemantics returns the CWE classification baseline applied to
+// every finding in the report. The engine keeps its native detection; the
+// report annotates the interpretation boundary so consumers (benchmarks,
+// triage, re-validation) share one reading without changing engine output.
+func auditReportCWESemantics() string {
+	return "严格 CWE 语义：CWE-78 仅指经由 shell 求值的命令注入（exec 字符串含 shell 元字符/命令拼接）；仅参数注入（argv 注入、无 shell 求值）保留证据与严重度但不计为 CWE-78，报告层标注、引擎检测口径不变；其余 CWE 按 MITRE 定义标注。"
 }
 
 func sanitizeAuditGates(gates map[string]audit.GateResult, redactPaths []string) map[string]audit.GateResult {

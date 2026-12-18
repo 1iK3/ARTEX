@@ -399,10 +399,16 @@ func TestAuditReportJSONShapeExcludesSnapshotPath(t *testing.T) {
 	}
 	for _, key := range []string{"session_id", "task_id", "source", "depth", "status", "scope",
 		"method", "risk", "gates", "coverage", "engines", "findings", "phases", "hypotheses",
-		"gaps", "limitations", "generated_at"} {
+		"gaps", "limitations", "cwe_semantics", "generated_at"} {
 		if _, ok := decoded[key]; !ok {
 			t.Errorf("json report lacks %q", key)
 		}
+	}
+	if !strings.Contains(string(raw), "严格 CWE 语义") {
+		t.Errorf("json report lacks the CWE semantics baseline")
+	}
+	if !strings.Contains(md, "CWE 口径") {
+		t.Errorf("markdown report lacks the CWE semantics line")
 	}
 	findings, ok := decoded["findings"].(map[string]any)
 	if !ok {
