@@ -28,6 +28,8 @@ import org.objectweb.asm.Type;
  *   <li>java.lang.Runtime.exec* — command execution (CWE-78)</li>
  *   <li>java.lang.ProcessBuilder.start — command execution (CWE-78)</li>
  *   <li>java.io.FileInputStream / FileOutputStream / FileReader / FileWriter ctors — file access (CWE-22)</li>
+ *   <li>java.nio.file.Files.readAllBytes / newInputStream / newByteChannel — file access (CWE-22)</li>
+ *   <li>java.nio.file.Paths.get — path construction (CWE-22)</li>
  *   <li>java.net.URL.openConnection — SSRF (CWE-918)</li>
  *   <li>javax.naming.InitialContext.lookup — JNDI (CWE-502)</li>
  *   <li>java.beans.XMLDecoder ctor — unsafe deserialization (CWE-502)</li>
@@ -52,6 +54,14 @@ public final class Agent implements ClassFileTransformer {
         addSink("java/io/FileOutputStream", "<init>", "FileOutputStream.open");
         addSink("java/io/FileReader", "<init>", "FileReader.open");
         addSink("java/io/FileWriter", "<init>", "FileWriter.open");
+        // NIO file APIs: Files.readAllBytes etc. open the file through
+        // FileChannelImpl, NOT FileInputStream — without these sinks a
+        // Files-based path traversal (e.g. java-sec-code PathTraversal) is
+        // invisible to the probe.
+        addSink("java/nio/file/Files", "readAllBytes", "Files.readAllBytes");
+        addSink("java/nio/file/Files", "newInputStream", "Files.newInputStream");
+        addSink("java/nio/file/Files", "newByteChannel", "Files.newByteChannel");
+        addSink("java/nio/file/Paths", "get", "Paths.get");
         addSink("java/net/URL", "openConnection", "URL.openConnection");
         addSink("javax/naming/InitialContext", "lookup", "InitialContext.lookup");
         addSink("java/beans/XMLDecoder", "<init>", "XMLDecoder.open");
@@ -199,6 +209,17 @@ public final class Agent implements ClassFileTransformer {
         public void visitCode() {
             super.visitCode();
             mv.visitLdcInsn(label);
+            if ("ProcessBuilder.start".equals(label)) {
+                // start() takes no args; record the command list instead of the
+                // ProcessBuilder.toString() so the token payload stays visible.
+                // Delegate through a static helper: a self-referencing
+                // INVOKEVIRTUAL on a retransformed java.base class (JDK8)
+                // triggers a circular NoClassDefFoundError.
+                mv.visitVarInsn(Opcodes.ALOAD, 0);
+                mv.visitMethodInsn(Opcodes.INVOKESTATIC, RECORD_OWNER, "recordProcessStart",
+                        "(Ljava/lang/Object;)V", false);
+                return;
+            }
             boolean isStatic = (access & Opcodes.ACC_STATIC) != 0;
             // slots: instance methods start with `this` at slot 0
             int slot = isStatic ? 0 : 1;

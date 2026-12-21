@@ -27,6 +27,49 @@ func dynvFinding(taskID int64, cwe, path string, verification string) *db.DBFind
 	}
 }
 
+func TestBuildVerificationPlanEntriesOverride(t *testing.T) {
+	cfg := `{"source_type":"local","local_path":"/workspaces/java-sec-code","depth":"quick","dynamic_verify":{"enabled":true,"languages":["java"],"max_findings":5,"budget":{"timeout_s":120,"memory_mb":2048,"cpus":2},"app":{"jar":"/tmp/java-sec-code.jar","port":8788,"ready_timeout_s":300,"command":["/opt/jdk8/bin/java","-jar","/app/testapp.jar","--server.port=8788"],"files":{"/app/jsc-extra.properties":"/tmp/jsc-extra.properties"}},"entries":{"CWE-78":{"path":"/rce/runtime/exec","query_param":"cmd"},"CWE-22":{"path":"/path_traversal/vul","query_param":"filepath"},"CWE-918":{"path":"/ssrf/urlConnection/vuln","query_param":"url"}}}}`
+	taskID := int64(9)
+	plan, dv, err := buildVerificationPlan(taskID, dynvFinding(taskID, "CWE-78", "CommandController.java", "candidate"), json.RawMessage(cfg))
+	if err != nil {
+		t.Fatalf("buildVerificationPlan: %v", err)
+	}
+	if plan.App.Command[0] != "/opt/jdk8/bin/java" {
+		t.Errorf("command[0] = %q, want JDK8 path", plan.App.Command[0])
+	}
+	if plan.App.Files["/app/jsc-extra.properties"] != "/tmp/jsc-extra.properties" {
+		t.Errorf("extra file mount = %v", plan.App.Files)
+	}
+	// real-app knobs: the CPU budget and the readiness timeout are plan
+	// fields, not hardcoded — verification of a full application needs both.
+	if plan.Budget.CPUs != 2 || plan.Budget.TimeoutNS != 120*time.Second || plan.Budget.MemoryMB != 2048 {
+		t.Errorf("budget = %+v", plan.Budget)
+	}
+	if plan.App.ReadyTimeout != 300*time.Second {
+		t.Errorf("ready timeout = %v, want 300s", plan.App.ReadyTimeout)
+	}
+	if plan.Entry.Path != "/rce/runtime/exec" || plan.Entry.QueryParam != "cmd" ||
+		plan.Entry.Method != "GET" || plan.Entry.TaintPosition != "query" {
+		t.Errorf("CWE-78 entry = %+v", plan.Entry)
+	}
+	// empty override fields fall back to built-in values
+	plan2, _, err := buildVerificationPlan(taskID, dynvFinding(taskID, "CWE-22", "PathTraversal.java", "candidate"), json.RawMessage(cfg))
+	if err != nil {
+		t.Fatalf("plan2: %v", err)
+	}
+	if plan2.Entry.Path != "/path_traversal/vul" || plan2.Entry.QueryParam != "filepath" {
+		t.Errorf("CWE-22 entry = %+v", plan2.Entry)
+	}
+	if e := dv.Entries["CWE-78"]; e == nil || e.Method != "GET" || e.Path != "/rce/runtime/exec" {
+		t.Errorf("normalized override = %+v", e)
+	}
+	// a CWE without payload support stays unsupported regardless of entries
+	_, _, err = buildVerificationPlan(taskID, dynvFinding(taskID, "CWE-441", "Other.java", "candidate"), json.RawMessage(cfg))
+	if err == nil || !strings.Contains(err.Error(), "尚无载荷模板") {
+		t.Errorf("CWE-441: err = %v", err)
+	}
+}
+
 func TestBuildVerificationPlan(t *testing.T) {
 	taskID := int64(9)
 	finding := dynvFinding(taskID, "CWE-22", "ResourceController.java", "candidate")
@@ -80,6 +123,9 @@ func TestBuildVerificationPlan(t *testing.T) {
 	}
 	if plan.Budget.TimeoutNS != 60*time.Second || plan.Budget.MemoryMB != 1024 || plan.Budget.CPUs != 1 {
 		t.Errorf("budget = %+v", plan.Budget)
+	}
+	if plan.App.ReadyTimeout != audit.DefaultDynamicVerifyReadyTimeoutS*time.Second {
+		t.Errorf("default ready timeout = %v, want %ds", plan.App.ReadyTimeout, audit.DefaultDynamicVerifyReadyTimeoutS)
 	}
 	if !strings.HasPrefix(plan.RunID, "dynv-9-101-") {
 		t.Errorf("run id = %q", plan.RunID)

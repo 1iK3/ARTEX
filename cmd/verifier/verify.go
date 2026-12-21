@@ -95,6 +95,16 @@ func runVerification(ctx context.Context, d dockerRunner, cfg Config, p *verifie
 	}
 	_ = os.Chmod(outDir, 0o777) // nonroot container user must write traces
 
+	// Token-named marker file: path-traversal payloads cannot carry the token
+	// in an existing path, so the daemon pre-plants <outDir>/vt-<token>.conf
+	// (reachable inside the container as /verifier-out/vt-<token>.conf) and
+	// the CWE-22 template reads it — the sink param and the response both
+	// carry the token, giving full payload->sink correlation.
+	if p.Token != "" {
+		_ = os.WriteFile(filepath.Join(outDir, "vt-"+p.Token+".conf"),
+			[]byte("verifier-marker "+p.Token+"\n"), 0o644)
+	}
+
 	netID, err := networkCreate(ctx, d, netName)
 	if err != nil {
 		return blocked(ctx, d, res, fmt.Sprintf("network create: %v", err))
@@ -228,7 +238,11 @@ func noProxyClient(timeout time.Duration) *http.Client {
 	}
 }
 
-// waitHealth polls the app until 2xx or timeout.
+// waitHealth polls the app until it answers over HTTP or the context
+// expires. ANY HTTP response (2xx-5xx) counts as ready: reachability is the
+// signal, not the app's own health verdict — Spring Boot actuator /health
+// returns 503 while a dependency (e.g. MySQL) is DOWN, which is exactly the
+// state we want to probe. Connection failures keep polling.
 func waitHealth(ctx context.Context, base, path string) error {
 	if path == "" {
 		path = "/"
@@ -243,7 +257,7 @@ func waitHealth(ctx context.Context, base, path string) error {
 		if err == nil {
 			io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			resp.Body.Close()
-			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			if resp.StatusCode >= 100 && resp.StatusCode < 600 {
 				return nil
 			}
 		}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"net"
 	"net/http"
@@ -309,6 +310,40 @@ func TestReplayRequestEndToEnd(t *testing.T) {
 	}
 	if rec.Status != 200 || !strings.Contains(rec.BodyPrefix, "; id") {
 		t.Fatalf("unexpected record: %+v", rec)
+	}
+}
+
+func TestWaitHealthAcceptsNon2xx(t *testing.T) {
+	// Spring Boot actuator /health answers 503 while a dependency is DOWN —
+	// that is exactly the state we want to probe, so any HTTP response must
+	// count as ready.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		fmt.Fprint(w, `{"status":"DOWN"}`)
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := waitHealth(ctx, srv.URL, "/health"); err != nil {
+		t.Fatalf("waitHealth on 503 endpoint: %v", err)
+	}
+}
+
+func TestWaitHealthTimesOutOnSilence(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// accept but never respond
+		<-r.Context().Done()
+	}))
+	base := srv.URL
+	srv.Close() // nothing listening anymore
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	if err := waitHealth(ctx, base, "/health"); err == nil {
+		t.Fatal("expected error for unreachable app")
+	}
+	if time.Since(start) < 4*time.Second {
+		t.Fatalf("expected near-timeout wait, got %v", time.Since(start))
 	}
 }
 

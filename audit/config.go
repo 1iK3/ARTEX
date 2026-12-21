@@ -99,6 +99,19 @@ type DynamicVerifyConfig struct {
 	Image string `json:"image,omitempty"`
 	// App carries the runnable artifact on the daemon host (M0: prebuilt jar).
 	App *DynamicVerifyApp `json:"app,omitempty"`
+	// Entries override the built-in replay entry templates per CWE, keyed by
+	// CWE id. Real applications expose different routes than the demo testapp;
+	// empty fields fall back to the built-in template values.
+	Entries map[string]*DynamicVerifyEntryConfig `json:"entries,omitempty"`
+}
+
+// DynamicVerifyEntryConfig overrides one built-in replay entry template.
+type DynamicVerifyEntryConfig struct {
+	Method        string `json:"method,omitempty"`
+	Path          string `json:"path,omitempty"`
+	TaintPosition string `json:"taint_position,omitempty"`
+	QueryParam    string `json:"query_param,omitempty"`
+	BodyTemplate  string `json:"body_template,omitempty"`
 }
 
 // DynamicVerifyBudget bounds a single verification run.
@@ -106,6 +119,10 @@ type DynamicVerifyBudget struct {
 	MaxContainersPerFinding int `json:"max_containers_per_finding,omitempty"`
 	TimeoutS                int `json:"timeout_s,omitempty"`
 	MemoryMB                int `json:"memory_mb,omitempty"`
+	// CPUs limits the app container. Real apps (Spring Boot under the
+	// instrumenting agent) boot several minutes slower at 1 CPU; raise it for
+	// E2E-style verification of full applications. Default 1.
+	CPUs float64 `json:"cpus,omitempty"`
 }
 
 // DynamicVerifyApp names the M0 runnable artifact (a prebuilt app jar on the
@@ -118,15 +135,29 @@ type DynamicVerifyApp struct {
 	// daemon host; default: sibling of AgentJar. The agent resolves it next
 	// to its own jar inside the container, so both must be deployed together.
 	AgentBootJar string `json:"agent_boot_jar,omitempty"`
+	// Command overrides the container command (default: java -jar <jar> <port>).
+	// Real applications need runtime-specific flags, e.g. a JDK8 path or
+	// --spring.config.location; argv-only, never a shell string.
+	Command []string `json:"command,omitempty"`
+	// Files are extra read-only mounts, container path => host path. The app
+	// jar itself is always mounted at /app/app.jar; use Files for external
+	// config (e.g. {"<container>": "<host>"}).
+	Files map[string]string `json:"files,omitempty"`
+	// ReadyTimeoutS is how long the daemon waits for the app's HTTP endpoint
+	// before declaring blocked. 0 = default (180s). Real applications under
+	// the instrumenting agent need headroom beyond the 60s of the M0 testapp.
+	ReadyTimeoutS int `json:"ready_timeout_s,omitempty"`
 }
 
 const (
-	DefaultDynamicVerifyMaxFindings = 10
-	DefaultDynamicVerifyTimeoutS    = 300
-	DefaultDynamicVerifyMemoryMB    = 2048
-	DefaultDynamicVerifyAppPort     = 8788
-	DefaultDynamicVerifyImage       = "artex-kali-audit:feat-code-audit-p0"
-	DefaultDynamicVerifyAgentJar    = "/opt/verifier/verifier-agent.jar"
+	DefaultDynamicVerifyMaxFindings   = 10
+	DefaultDynamicVerifyTimeoutS      = 300
+	DefaultDynamicVerifyMemoryMB      = 2048
+	DefaultDynamicVerifyCPUs          = 1
+	DefaultDynamicVerifyReadyTimeoutS = 180
+	DefaultDynamicVerifyAppPort       = 8788
+	DefaultDynamicVerifyImage         = "artex-kali-audit:feat-code-audit-p0"
+	DefaultDynamicVerifyAgentJar      = "/opt/verifier/verifier-agent.jar"
 	// DefaultDynamicVerifyAgentBootJar is the default sibling boot jar.
 	DefaultDynamicVerifyAgentBootJar = "/opt/verifier/verifier-boot.jar"
 )
@@ -260,7 +291,10 @@ func NormalizeDynamicVerifyConfig(cfg *DynamicVerifyConfig) *DynamicVerifyConfig
 			out.Image = DefaultDynamicVerifyImage
 		}
 	}
-	if out.Budget != nil {
+	if out.Budget == nil {
+		out.Budget = &DynamicVerifyBudget{}
+	}
+	{
 		budget := *out.Budget
 		if budget.TimeoutS == 0 {
 			budget.TimeoutS = DefaultDynamicVerifyTimeoutS
@@ -270,6 +304,9 @@ func NormalizeDynamicVerifyConfig(cfg *DynamicVerifyConfig) *DynamicVerifyConfig
 		}
 		if budget.MaxContainersPerFinding == 0 {
 			budget.MaxContainersPerFinding = 1
+		}
+		if budget.CPUs <= 0 {
+			budget.CPUs = DefaultDynamicVerifyCPUs
 		}
 		out.Budget = &budget
 	}
@@ -281,6 +318,9 @@ func NormalizeDynamicVerifyConfig(cfg *DynamicVerifyConfig) *DynamicVerifyConfig
 		if app.Port == 0 {
 			app.Port = DefaultDynamicVerifyAppPort
 		}
+		if app.ReadyTimeoutS == 0 {
+			app.ReadyTimeoutS = DefaultDynamicVerifyReadyTimeoutS
+		}
 		if app.AgentJar == "" {
 			app.AgentJar = DefaultDynamicVerifyAgentJar
 		}
@@ -288,7 +328,52 @@ func NormalizeDynamicVerifyConfig(cfg *DynamicVerifyConfig) *DynamicVerifyConfig
 			// The agent locates its bootstrap helper next to its own jar.
 			app.AgentBootJar = filepath.Join(filepath.Dir(app.AgentJar), "verifier-boot.jar")
 		}
+		if len(app.Command) > 0 {
+			command := make([]string, 0, len(app.Command))
+			for _, arg := range app.Command {
+				if arg = strings.TrimSpace(arg); arg != "" {
+					command = append(command, arg)
+				}
+			}
+			app.Command = command
+		}
+		if len(app.Files) > 0 {
+			files := make(map[string]string, len(app.Files))
+			for containerPath, hostPath := range app.Files {
+				containerPath = strings.TrimSpace(containerPath)
+				hostPath = strings.TrimSpace(hostPath)
+				if containerPath != "" && hostPath != "" {
+					files[containerPath] = hostPath
+				}
+			}
+			app.Files = files
+		}
 		out.App = &app
+	}
+	if len(out.Entries) > 0 {
+		entries := make(map[string]*DynamicVerifyEntryConfig, len(out.Entries))
+		for cwe, e := range out.Entries {
+			if e == nil {
+				continue
+			}
+			ee := *e
+			ee.Method = strings.ToUpper(strings.TrimSpace(ee.Method))
+			ee.Path = strings.TrimSpace(ee.Path)
+			ee.TaintPosition = strings.TrimSpace(ee.TaintPosition)
+			ee.QueryParam = strings.TrimSpace(ee.QueryParam)
+			ee.BodyTemplate = strings.TrimSpace(ee.BodyTemplate)
+			if ee.Path == "" {
+				continue // drop entries without a route
+			}
+			if ee.Method == "" {
+				ee.Method = "GET"
+			}
+			if ee.TaintPosition == "" {
+				ee.TaintPosition = "query"
+			}
+			entries[cwe] = &ee
+		}
+		out.Entries = entries
 	}
 	return &out
 }
@@ -315,6 +400,22 @@ func validateDynamicVerifyConfig(cfg *DynamicVerifyConfig) error {
 	}
 	if cfg.App != nil && (cfg.App.Port < 1 || cfg.App.Port > 65535) {
 		return errors.New("dynamic_verify.app.port 必须在 1..65535 之间")
+	}
+	if cfg.App != nil && len(cfg.App.Command) > 0 && strings.TrimSpace(cfg.App.Command[0]) == "" {
+		return errors.New("dynamic_verify.app.command 首项不能为空")
+	}
+	for cwe, e := range cfg.Entries {
+		if e == nil {
+			continue
+		}
+		if !strings.HasPrefix(strings.TrimSpace(e.Path), "/") {
+			return fmt.Errorf("dynamic_verify.entries[%s].path 必须以 / 开头", cwe)
+		}
+		switch e.TaintPosition {
+		case "", "query", "body", "path", "header":
+		default:
+			return fmt.Errorf("dynamic_verify.entries[%s].taint_position 必须是 query|body|path|header", cwe)
+		}
 	}
 	return nil
 }

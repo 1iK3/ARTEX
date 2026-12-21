@@ -36,15 +36,15 @@ import (
 )
 
 const (
-	verifierDefaultURL        = "http://127.0.0.1:9393"
-	verifierEgressSinkPort    = 9394
-	verifierRunTimeoutMargin  = 30 * time.Second
-	verifierMaxTraceKB        = 1024
-	verifierMaxReplays        = 16
-	verifierAppJarContainer   = "/app/testapp.jar"
-	verifierAppHealthPath     = "/health"
-	verifierAppReadyTimeout   = 60 * time.Second
-	verifierEvidenceMaxReason = 4000
+	verifierDefaultURL           = "http://127.0.0.1:9393"
+	verifierEgressSinkPort       = 9394
+	verifierRunTimeoutMargin     = 30 * time.Second
+	verifierMaxTraceKB           = 16384 // 16MB: a full app boot under the agent writes ~1.2MB of traces; 1MB truncation hid the replay-time sink traces (they sit at the end of the file) and turned real hits into not_reproduced
+	verifierMaxReplays           = 16
+	verifierAppJarContainer      = "/app/testapp.jar"
+	verifierAppHealthPath        = "/health"
+	verifierAppReadyTimeout      = 60 * time.Second
+	verifierEvidenceMaxReason    = 4000
 	verifierReportRefreshTimeout = 30 * time.Second
 )
 
@@ -53,17 +53,12 @@ var (
 	errDynamicVerifyUnsupported = errors.New("finding 不满足动态验证条件")
 )
 
-// dynamicVerifyEntry maps a CWE to the replay request shape used by the M0
+// dynamicVerifyEntries maps a CWE to the replay request shape used by the M0
 // testapp and its payload templates (verifier/templates.go). Routes not
-// implemented by the testapp yield 404 at replay time, which surfaces as
-// "not_reproduced" — an honest result rather than a fake pass.
-var dynamicVerifyEntries = map[string]struct {
-	Method        string
-	Path          string
-	TaintPosition string
-	QueryParam    string
-	BodyTemplate  string
-}{
+// implemented by the target app yield 404 at replay time, which surfaces as
+// "not_reproduced" — an honest result rather than a fake pass. Real
+// applications override these per task via dynamic_verify.entries.
+var dynamicVerifyEntries = map[string]audit.DynamicVerifyEntryConfig{
 	"CWE-78":   {Method: "GET", Path: "/exec", TaintPosition: "query", QueryParam: "cmd"},
 	"CWE-22":   {Method: "GET", Path: "/read", TaintPosition: "query", QueryParam: "file"},
 	"CWE-918":  {Method: "GET", Path: "/fetch", TaintPosition: "query", QueryParam: "url"},
@@ -72,6 +67,34 @@ var dynamicVerifyEntries = map[string]struct {
 	"CWE-79":   {Method: "GET", Path: "/echo", TaintPosition: "query", QueryParam: "q"},
 	"CWE-434":  {Method: "POST", Path: "/upload", TaintPosition: "body", BodyTemplate: `$PAYLOAD`},
 	"CWE-1321": {Method: "POST", Path: "/settings", TaintPosition: "body", BodyTemplate: `$PAYLOAD`},
+}
+
+// dynamicVerifyEntryFor resolves the replay entry for a CWE, merging the
+// task-level entries override (non-empty fields win) over the built-in
+// template. A CWE with no built-in template and no override is unsupported.
+func dynamicVerifyEntryFor(cwe string, dv *audit.DynamicVerifyConfig) (audit.DynamicVerifyEntryConfig, bool) {
+	entry, ok := dynamicVerifyEntries[cwe]
+	if dv != nil {
+		if override, has := dv.Entries[cwe]; has && override != nil && override.Path != "" {
+			ok = true
+			if override.Method != "" {
+				entry.Method = override.Method
+			}
+			if override.Path != "" {
+				entry.Path = override.Path
+			}
+			if override.TaintPosition != "" {
+				entry.TaintPosition = override.TaintPosition
+			}
+			if override.QueryParam != "" {
+				entry.QueryParam = override.QueryParam
+			}
+			if override.BodyTemplate != "" {
+				entry.BodyTemplate = override.BodyTemplate
+			}
+		}
+	}
+	return entry, ok
 }
 
 // validateDynamicVerifyEligibility gates a finding for dynamic verification:
@@ -127,7 +150,7 @@ func buildVerificationPlan(taskID int64, finding *db.DBFinding, auditConfig json
 	if dv.App == nil || strings.TrimSpace(dv.App.Jar) == "" {
 		return nil, dv, errors.New("dynamic_verify.app.jar 未配置（daemon 宿主上的应用 jar 路径）")
 	}
-	entry, ok := dynamicVerifyEntries[finding.CWEID]
+	entry, ok := dynamicVerifyEntryFor(finding.CWEID, dv)
 	if !ok {
 		return nil, dv, fmt.Errorf("%w: CWE %s 无入口模板", errDynamicVerifyUnsupported, finding.CWEID)
 	}
@@ -137,10 +160,22 @@ func buildVerificationPlan(taskID int64, finding *db.DBFinding, auditConfig json
 	budget := &verifier.Budget{
 		TimeoutNS:  time.Duration(dv.Budget.TimeoutS) * time.Second,
 		MemoryMB:   int64(dv.Budget.MemoryMB),
-		CPUs:       1,
+		CPUs:       dv.Budget.CPUs,
 		MaxReplays: verifierMaxReplays,
 		MaxTraceKB: verifierMaxTraceKB,
 	}
+	appCommand := []string{"java", "-jar", verifierAppJarContainer, strconv.Itoa(port)}
+	if len(dv.App.Command) > 0 {
+		appCommand = append([]string(nil), dv.App.Command...)
+	}
+	appFiles := map[string]string{verifierAppJarContainer: dv.App.Jar}
+	for containerPath, hostPath := range dv.App.Files {
+		if containerPath == "" || hostPath == "" {
+			continue
+		}
+		appFiles[containerPath] = hostPath
+	}
+	readyTimeout := time.Duration(dv.App.ReadyTimeoutS) * time.Second
 	plan := &verifier.Plan{
 		ProtocolVersion: verifier.ProtocolVersion,
 		RunID:           fmt.Sprintf("dynv-%d-%d-%d", taskID, finding.ID, time.Now().UnixNano()),
@@ -149,11 +184,11 @@ func buildVerificationPlan(taskID int64, finding *db.DBFinding, auditConfig json
 		CWE:             finding.CWEID,
 		Image:           verifier.ImageRef{Name: dv.Image},
 		App: verifier.AppSpec{
-			Command:      []string{"java", "-jar", verifierAppJarContainer, strconv.Itoa(port)},
+			Command:      appCommand,
 			Port:         port,
 			HealthPath:   verifierAppHealthPath,
-			ReadyTimeout: verifierAppReadyTimeout,
-			Files:        map[string]string{verifierAppJarContainer: dv.App.Jar},
+			ReadyTimeout: readyTimeout,
+			Files:        appFiles,
 		},
 		Entry: verifier.EntrySpec{
 			Method:        entry.Method,

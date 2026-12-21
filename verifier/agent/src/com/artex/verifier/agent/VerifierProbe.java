@@ -22,13 +22,55 @@ import java.util.List;
  */
 public final class VerifierProbe {
 
-    private static final int MAX_TRACES = 512;
+    private static final int MAX_TRACES = 10000;
     private static final int MAX_PARAM_LEN = 2048;
     private static int traceCount = 0;
     private static Path traceFile;
     private static boolean initDone = false;
 
     private VerifierProbe() {}
+
+    /**
+     * Classloader / JDK-internal frames whose sink hits are startup noise
+     * (fat-jar class scanning, tz data loading), not application data flow.
+     */
+    private static final String[] NOISE_MARKERS = {
+        "LaunchedURLClassLoader", "URLClassLoader", "sun.misc.URLClassPath",
+        "sun.util.calendar.ZoneInfo", "java.util.TimeZone",
+    };
+
+    private static boolean isNoise(StackTraceElement[] stack) {
+        for (StackTraceElement e : stack) {
+            String cls = e.getClassName();
+            for (String m : NOISE_MARKERS) {
+                if (cls.contains(m)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** Called from instrumented bytecode at method entry (1-arg form). */
+    public static synchronized void record(String sink, Object a0) {
+        record(sink, a0, null, null, null);
+    }
+
+    /**
+     * Records {@code ProcessBuilder.start()} hits. The command list is read
+     * here rather than in the instrumented bytecode: a self-referencing
+     * INVOKEVIRTUAL inside a retransformed java.base class (JDK8) breaks
+     * class definition with a circular NoClassDefFoundError.
+     */
+    public static synchronized void recordProcessStart(Object builder) {
+        String command = String.valueOf(builder);
+        try {
+            command = String.valueOf(((ProcessBuilder) builder).command());
+        } catch (Throwable ignored) {
+            // keep the toString fallback
+        }
+        record("ProcessBuilder.start", command);
+    }
 
     /** Called from instrumented bytecode at method entry. */
     public static synchronized void record(String sink, Object a0, Object a1, Object a2, Object a3) {
@@ -37,6 +79,10 @@ public final class VerifierProbe {
                 init();
             }
             if (traceCount >= MAX_TRACES) {
+                return;
+            }
+            StackTraceElement[] stack = Thread.currentThread().getStackTrace();
+            if (isNoise(stack)) {
                 return;
             }
             traceCount++;
@@ -59,7 +105,7 @@ public final class VerifierProbe {
                 sb.append('"').append(jsonEscape(stringify(a))).append('"');
             }
             sb.append("],\"stack\":[");
-            appendStack(sb);
+            appendStack(sb, stack);
             sb.append("]}\n");
             if (traceFile != null) {
                 Files.write(traceFile, sb.toString().getBytes(StandardCharsets.UTF_8),
@@ -85,8 +131,7 @@ public final class VerifierProbe {
         }
     }
 
-    private static void appendStack(StringBuilder sb) {
-        StackTraceElement[] stack = Thread.currentThread().getStackTrace();
+    private static void appendStack(StringBuilder sb, StackTraceElement[] stack) {
         int n = 0;
         for (StackTraceElement e : stack) {
             String cls = e.getClassName();
