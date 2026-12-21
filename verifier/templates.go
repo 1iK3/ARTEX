@@ -44,9 +44,15 @@ func PayloadTemplates(cwe string) []Payload {
 		}
 	case "CWE-78":
 		return []Payload{
-			{ID: "cwe78-shell-id", Value: "; id #" + tokenMarker, Notes: []string{"shell eval then id; expect uid= in body"}, Expect: "response-diff"},
-			{ID: "cwe78-subshell", Value: "$(id) #" + tokenMarker, Notes: []string{"command substitution"}, Expect: "response-diff"},
-			{ID: "cwe78-pipe", Value: "| id #" + tokenMarker, Notes: []string{"pipe variant"}, Expect: "response-diff"},
+			// Values use a "true;"/"true |" prefix so they are valid BOTH as a
+			// standalone script (raw-command apps like testapp /exec) and as an
+			// appended suffix after a fixed command (e.g. "ping -c 1 <host>"):
+			// a leading ";" would be a POSIX syntax error when the app runs the
+			// whole parameter as the script.
+			{ID: "cwe78-shell-id", Value: "true; id #" + tokenMarker, Notes: []string{"shell eval then id; expect uid= in body"}, Expect: "response-diff"},
+			{ID: "cwe78-subshell", Value: "true; $(id) #" + tokenMarker, Notes: []string{"command substitution"}, Expect: "response-diff"},
+			{ID: "cwe78-echo", Value: "true; echo " + tokenMarker + "-iast #", Notes: []string{"output-diff variant: token echoed into body, guaranteed body difference vs baseline"}, Expect: "response-diff"},
+			{ID: "cwe78-pipe", Value: "true | id #" + tokenMarker, Notes: []string{"pipe variant"}, Expect: "response-diff"},
 		}
 	case "CWE-22":
 		return []Payload{
