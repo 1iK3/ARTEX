@@ -78,12 +78,52 @@ type Config struct {
 	CWEIDs        []string          `json:"cwe_ids,omitempty"`
 	Languages     []string          `json:"languages,omitempty"`
 	MaxRounds     int               `json:"max_rounds"`
-	Engines       map[string]string `json:"engines,omitempty"` // codegraph: required|auto|off; codeql,joern: auto|off
-	Budgets       map[string]any    `json:"budgets,omitempty"`
-	Worker        *WorkerConfig     `json:"worker,omitempty"`
-	IncludeTests  bool              `json:"include_tests,omitempty"`
-	IncludeVendor bool              `json:"include_vendor,omitempty"`
+	Engines       map[string]string    `json:"engines,omitempty"` // codegraph: required|auto|off; codeql,joern: auto|off
+	Budgets       map[string]any       `json:"budgets,omitempty"`
+	Worker        *WorkerConfig        `json:"worker,omitempty"`
+	DynamicVerify *DynamicVerifyConfig `json:"dynamic_verify,omitempty"`
+	IncludeTests  bool                 `json:"include_tests,omitempty"`
+	IncludeVendor bool                 `json:"include_vendor,omitempty"`
 }
+
+// DynamicVerifyConfig selects the IAST dynamic-verification runtime (立项 §7).
+// Enabling it at creation time does not require the daemon to be reachable;
+// availability is checked per run at enqueue time, so a task can be created
+// even while the verifier host is offline.
+type DynamicVerifyConfig struct {
+	Enabled   bool                  `json:"enabled,omitempty"`
+	Languages []string              `json:"languages,omitempty"` // eligible languages ("" = any)
+	MaxFindings int                 `json:"max_findings,omitempty"`
+	Budget    *DynamicVerifyBudget  `json:"budget,omitempty"`
+	// Image is the allowlisted container image name on the daemon host.
+	Image string `json:"image,omitempty"`
+	// App carries the runnable artifact on the daemon host (M0: prebuilt jar).
+	App *DynamicVerifyApp `json:"app,omitempty"`
+}
+
+// DynamicVerifyBudget bounds a single verification run.
+type DynamicVerifyBudget struct {
+	MaxContainersPerFinding int `json:"max_containers_per_finding,omitempty"`
+	TimeoutS                int `json:"timeout_s,omitempty"`
+	MemoryMB                int `json:"memory_mb,omitempty"`
+}
+
+// DynamicVerifyApp names the M0 runnable artifact (a prebuilt app jar on the
+// daemon host) and the port the app listens on inside the container.
+type DynamicVerifyApp struct {
+	Jar      string `json:"jar,omitempty"`       // host path of the app jar (daemon host)
+	Port     int    `json:"port,omitempty"`      // app listen port inside the container
+	AgentJar string `json:"agent_jar,omitempty"` // host path of verifier-agent.jar (daemon host)
+}
+
+const (
+	DefaultDynamicVerifyMaxFindings = 10
+	DefaultDynamicVerifyTimeoutS    = 300
+	DefaultDynamicVerifyMemoryMB    = 2048
+	DefaultDynamicVerifyAppPort     = 8788
+	DefaultDynamicVerifyImage       = "artex-kali-audit:feat-code-audit-p0"
+	DefaultDynamicVerifyAgentJar    = "/opt/verifier/verifier-agent.jar"
+)
 
 // WorkerConfig selects and parameterizes the task's worker runtime. External
 // CLI backends are argv-only; ARTEX never builds a shell string from them.
@@ -146,6 +186,7 @@ func NormalizeConfig(c Config) Config {
 	c.Languages = normalizeLanguages(c.Languages)
 	c.Engines = normalizeEngines(c.Engines)
 	c.Worker = NormalizeWorkerConfig(c.Worker)
+	c.DynamicVerify = NormalizeDynamicVerifyConfig(c.DynamicVerify)
 	if c.Budgets != nil {
 		budgets := make(map[string]any, len(c.Budgets))
 		for name, value := range c.Budgets {
@@ -194,6 +235,77 @@ func normalizeWorkerArgs(args []string) []string {
 		out = append(out, strings.TrimSpace(arg))
 	}
 	return out
+}
+
+// NormalizeDynamicVerifyConfig fills IAST dynamic-verification defaults. A nil
+// config stays nil (dynamic verification disabled).
+func NormalizeDynamicVerifyConfig(cfg *DynamicVerifyConfig) *DynamicVerifyConfig {
+	if cfg == nil {
+		return nil
+	}
+	out := *cfg
+	out.Languages = normalizeLanguages(out.Languages)
+	out.Image = strings.TrimSpace(out.Image)
+	if out.Enabled {
+		if out.MaxFindings == 0 {
+			out.MaxFindings = DefaultDynamicVerifyMaxFindings
+		}
+		if out.Image == "" {
+			out.Image = DefaultDynamicVerifyImage
+		}
+	}
+	if out.Budget != nil {
+		budget := *out.Budget
+		if budget.TimeoutS == 0 {
+			budget.TimeoutS = DefaultDynamicVerifyTimeoutS
+		}
+		if budget.MemoryMB == 0 {
+			budget.MemoryMB = DefaultDynamicVerifyMemoryMB
+		}
+		if budget.MaxContainersPerFinding == 0 {
+			budget.MaxContainersPerFinding = 1
+		}
+		out.Budget = &budget
+	}
+	if out.App != nil {
+		app := *out.App
+		app.Jar = strings.TrimSpace(app.Jar)
+		app.AgentJar = strings.TrimSpace(app.AgentJar)
+		if app.Port == 0 {
+			app.Port = DefaultDynamicVerifyAppPort
+		}
+		if app.AgentJar == "" {
+			app.AgentJar = DefaultDynamicVerifyAgentJar
+		}
+		out.App = &app
+	}
+	return &out
+}
+
+// validateDynamicVerifyConfig validates structure only: whether the daemon and
+// the artifact actually exist is checked at enqueue time.
+func validateDynamicVerifyConfig(cfg *DynamicVerifyConfig) error {
+	if cfg == nil || !cfg.Enabled {
+		return nil
+	}
+	if cfg.MaxFindings < 1 || cfg.MaxFindings > 50 {
+		return errors.New("dynamic_verify.max_findings 必须在 1..50 之间")
+	}
+	if cfg.Image == "" {
+		return errors.New("dynamic_verify.image 不能为空")
+	}
+	if cfg.Budget != nil {
+		if cfg.Budget.TimeoutS < 0 || cfg.Budget.TimeoutS > 3600 {
+			return errors.New("dynamic_verify.budget.timeout_s 必须在 0..3600 之间")
+		}
+		if cfg.Budget.MemoryMB < 0 || cfg.Budget.MemoryMB > 32768 {
+			return errors.New("dynamic_verify.budget.memory_mb 必须在 0..32768 之间")
+		}
+	}
+	if cfg.App != nil && (cfg.App.Port < 1 || cfg.App.Port > 65535) {
+		return errors.New("dynamic_verify.app.port 必须在 1..65535 之间")
+	}
+	return nil
 }
 
 // ValidateConfig validates an audit config. The config is normalized first, so
@@ -273,6 +385,9 @@ func ValidateConfig(c Config, allowedLocalRoots []string) error {
 		}
 	}
 	if err := ValidateWorkerConfig(c.Worker); err != nil {
+		return err
+	}
+	if err := validateDynamicVerifyConfig(c.DynamicVerify); err != nil {
 		return err
 	}
 	return nil

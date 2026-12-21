@@ -76,8 +76,10 @@ func validatePlan(p *verifier.Plan, allow map[string]AllowlistEntry) error {
 	if p.Egress.Mode == "" {
 		p.Egress.Mode = "none"
 	}
-	if p.Probe.AgentSHA256 == "" || p.Probe.AgentPathOnHost == "" {
-		return fmt.Errorf("probe.agent_sha256 and probe.agent_path_on_host are required")
+	// AgentSHA256 is optional in M0 (agent built locally next to the daemon);
+	// when non-empty the daemon pins the jar digest.
+	if p.Probe.AgentPathOnHost == "" {
+		return fmt.Errorf("probe.agent_path_on_host is required")
 	}
 	if p.Probe.AgentPathInContainer == "" {
 		p.Probe.AgentPathInContainer = "/opt/verifier-agent.jar"

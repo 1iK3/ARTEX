@@ -1,0 +1,253 @@
+package server
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Autumn-27/artex/audit"
+	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/verifier"
+)
+
+const dynvJavaConfig = `{"source_type":"local","local_path":"/workspaces/java-resource","depth":"quick","dynamic_verify":{"enabled":true,"languages":["java"],"max_findings":5,"budget":{"timeout_s":60,"memory_mb":1024},"app":{"jar":"/tmp/testapp.jar","port":8788}}}`
+
+func dynvFinding(taskID int64, cwe, path string, verification string) *db.DBFinding {
+	return &db.DBFinding{
+		ID:           101,
+		TaskID:       &taskID,
+		CWEID:        cwe,
+		CodePath:     path,
+		CodeLine:     17,
+		Confidence:   0.8,
+		Verification: verification,
+	}
+}
+
+func TestBuildVerificationPlan(t *testing.T) {
+	taskID := int64(9)
+	finding := dynvFinding(taskID, "CWE-22", "ResourceController.java", "candidate")
+	plan, dv, err := buildVerificationPlan(taskID, finding, json.RawMessage(dynvJavaConfig))
+	if err != nil {
+		t.Fatalf("buildVerificationPlan: %v", err)
+	}
+	if dv == nil || !dv.Enabled {
+		t.Fatal("dv not enabled")
+	}
+	if plan.ProtocolVersion != verifier.ProtocolVersion {
+		t.Errorf("protocol = %d", plan.ProtocolVersion)
+	}
+	if plan.Image.Name != audit.DefaultDynamicVerifyImage {
+		t.Errorf("image = %q, want %q", plan.Image.Name, audit.DefaultDynamicVerifyImage)
+	}
+	if plan.FindingID != 101 || plan.TaskID != taskID || plan.CWE != "CWE-22" {
+		t.Errorf("identity = %d/%d/%s", plan.FindingID, plan.TaskID, plan.CWE)
+	}
+	if plan.App.Port != 8788 || len(plan.App.Command) != 4 || plan.App.Command[0] != "java" {
+		t.Errorf("app = %+v", plan.App)
+	}
+	if plan.App.Files[verifierAppJarContainer] != "/tmp/testapp.jar" {
+		t.Errorf("app jar mount = %v", plan.App.Files)
+	}
+	if plan.Entry.Method != "GET" || plan.Entry.Path != "/read" ||
+		plan.Entry.TaintPosition != "query" || plan.Entry.QueryParam != "file" {
+		t.Errorf("entry = %+v", plan.Entry)
+	}
+	if len(plan.Payloads) == 0 {
+		t.Fatal("no payloads")
+	}
+	tokenEmbedded := false
+	for _, p := range plan.Payloads {
+		if strings.Contains(p.Value, plan.Token) {
+			tokenEmbedded = true
+			break
+		}
+	}
+	if !tokenEmbedded {
+		t.Errorf("token %q not embedded in any payload (payloads=%v)", plan.Token, plan.Payloads)
+	}
+	if plan.Probe.AgentPathOnHost != audit.DefaultDynamicVerifyAgentJar {
+		t.Errorf("agent = %q", plan.Probe.AgentPathOnHost)
+	}
+	if plan.Probe.AgentPathInContainer != "/opt/verifier-agent.jar" {
+		t.Errorf("agent container path = %q", plan.Probe.AgentPathInContainer)
+	}
+	if plan.Egress.SinkPort != 9394 {
+		t.Errorf("egress sink port = %d", plan.Egress.SinkPort)
+	}
+	if plan.Budget.TimeoutNS != 60*time.Second || plan.Budget.MemoryMB != 1024 || plan.Budget.CPUs != 1 {
+		t.Errorf("budget = %+v", plan.Budget)
+	}
+	if !strings.HasPrefix(plan.RunID, "dynv-9-101-") {
+		t.Errorf("run id = %q", plan.RunID)
+	}
+	if plan.Source.LocalPath != "/workspaces/java-resource" {
+		t.Errorf("source = %+v", plan.Source)
+	}
+	if plan.Token == "" {
+		t.Fatal("empty taint token")
+	}
+}
+
+func TestBuildVerificationPlanErrors(t *testing.T) {
+	taskID := int64(9)
+	cases := []struct {
+		name    string
+		finding *db.DBFinding
+		cfg     string
+		want    string // substring of err
+	}{
+		{
+			name:    "disabled",
+			finding: dynvFinding(taskID, "CWE-22", "A.java", "candidate"),
+			cfg:     `{"source_type":"local"}`,
+			want:    "未启用 dynamic_verify",
+		},
+		{
+			name:    "unsupported cwe",
+			finding: dynvFinding(taskID, "CWE-999", "A.java", "candidate"),
+			cfg:     dynvJavaConfig,
+			want:    "CWE-999",
+		},
+		{
+			name:    "refuted finding",
+			finding: dynvFinding(taskID, "CWE-22", "A.java", audit.VerificationRefuted),
+			cfg:     dynvJavaConfig,
+			want:    "仅 unverified/candidate/confirmed",
+		},
+		{
+			name:    "non-java path",
+			finding: dynvFinding(taskID, "CWE-22", "app.py", "candidate"),
+			cfg:     `{"source_type":"local","dynamic_verify":{"enabled":true,"app":{"jar":"/tmp/t.jar"}}}`,
+			want:    "仅支持 Java",
+		},
+		{
+			name:    "not owned",
+			finding: dynvFinding(8, "CWE-22", "A.java", "candidate"),
+			cfg:     dynvJavaConfig,
+			want:    "不属于该任务",
+		},
+		{
+			name:    "missing jar",
+			finding: dynvFinding(taskID, "CWE-22", "A.java", "candidate"),
+			cfg:     `{"source_type":"local","dynamic_verify":{"enabled":true,"languages":["java"]}}`,
+			want:    "app.jar 未配置",
+		},
+		{
+			name:    "malformed config",
+			finding: dynvFinding(taskID, "CWE-22", "A.java", "candidate"),
+			cfg:     `{`,
+			want:    "解析 audit 配置失败",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := buildVerificationPlan(taskID, tc.finding, json.RawMessage(tc.cfg))
+			if err == nil {
+				t.Fatal("want error, got nil")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %q, want substring %q", err.Error(), tc.want)
+			}
+		})
+	}
+}
+
+func TestComputeDynamicVerdict(t *testing.T) {
+	hit := []verifier.ProbeTrace{{Sink: "Runtime.exec", Params: []string{"x", "tok-1"}, HasToken: true}}
+	same := []verifier.ResponseRecord{
+		{PayloadID: "", Status: 200, BodyHash: "a"},
+		{PayloadID: "v1", Status: 200, BodyHash: "a"},
+	}
+	diff := []verifier.ResponseRecord{
+		{PayloadID: "", Status: 200, BodyHash: "a"},
+		{PayloadID: "v1", Status: 500, BodyHash: "b"},
+	}
+	egress := []verifier.EgressRecord{{Target: "1.2.3.4:80", Action: "denied"}}
+	noHit := []verifier.ProbeTrace{{Sink: "FileInputStream", Params: []string{"x"}}}
+
+	cases := []struct {
+		name string
+		res  *verifier.RunResult
+		want string
+	}{
+		{"nil result", nil, db.DynamicVerdictBlocked},
+		{"daemon failed", &verifier.RunResult{Status: "failed", Error: "boom"}, db.DynamicVerdictBlocked},
+		{"hit + response diff", &verifier.RunResult{Status: "completed", Traces: hit, Responses: diff}, db.DynamicVerdictConfirmed},
+		{"hit + egress", &verifier.RunResult{Status: "completed", Traces: hit, Egress: egress}, db.DynamicVerdictConfirmed},
+		{"hit only", &verifier.RunResult{Status: "completed", Traces: hit, Responses: same}, db.DynamicVerdictPartiallyConfirmed},
+		{"no hit", &verifier.RunResult{Status: "completed", Traces: noHit, Responses: same}, db.DynamicVerdictNotReproduced},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			verdict, _, _ := computeDynamicVerdict(tc.res)
+			if verdict != tc.want {
+				t.Fatalf("verdict = %q, want %q", verdict, tc.want)
+			}
+		})
+	}
+}
+
+func TestDynamicVerifyConfigForTask(t *testing.T) {
+	task := &Task{ID: "9", AuditConfig: json.RawMessage(dynvJavaConfig)}
+	dv, err := dynamicVerifyConfigForTask(task)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !dv.Enabled || dv.MaxFindings != 5 {
+		t.Errorf("dv = %+v", dv)
+	}
+
+	task.AuditConfig = json.RawMessage(`{"source_type":"local"}`)
+	if _, err := dynamicVerifyConfigForTask(task); err != errDynamicVerifyNotEnabled {
+		t.Fatalf("err = %v, want errDynamicVerifyNotEnabled", err)
+	}
+
+	task.AuditConfig = json.RawMessage(`{`)
+	if _, err := dynamicVerifyConfigForTask(task); err == nil {
+		t.Fatal("want malformed-config error")
+	}
+}
+
+func TestAuditPathInt64(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/x", nil)
+	req.SetPathValue("fid", "42")
+	v, err := auditPathInt64(req, "fid")
+	if err != nil || v != 42 {
+		t.Fatalf("v=%d err=%v", v, err)
+	}
+	for _, bad := range []string{"0", "-1", "abc", ""} {
+		req.SetPathValue("fid", bad)
+		if _, err := auditPathInt64(req, "fid"); err == nil {
+			t.Fatalf("value %q: want error", bad)
+		}
+	}
+}
+
+// TestDynamicVerifyRoutesRegistered exercises the real mux: the five routes must
+// register without a pattern conflict and sit behind auth.
+func TestDynamicVerifyRoutesRegistered(t *testing.T) {
+	m := &Manager{tasks: map[string]*Task{"7": {ID: "7", Mode: db.TaskModePentest}}}
+	s := &Server{m: m, engine: &Engine{}, jwtKey: []byte("dynv-route-test-key")}
+	handler := s.Handler()
+
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/api/tasks/7/audit/findings/5/dynamic-verify"},
+		{http.MethodPost, "/api/tasks/7/audit/findings/dynamic-verify-batch"},
+		{http.MethodGet, "/api/tasks/7/audit/findings/dynamic-verify"},
+		{http.MethodGet, "/api/tasks/7/audit/findings/dynamic-verify/3"},
+		{http.MethodPost, "/api/tasks/7/audit/findings/dynamic-verify/3/rerun"},
+	} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("%s %s without auth = %d, want 401", tc.method, tc.path, rec.Code)
+		}
+	}
+}

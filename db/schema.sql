@@ -1633,3 +1633,29 @@ BEGIN
 END $$;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_assets_repository
   ON assets(url) WHERE type = 'repository';
+
+-- IAST 动态验证（立项 §7）：一次验证运行 = 一行。plan 为 verifier.Plan JSON
+--（含 run token），probe_traces/responses 为 daemon 返回的原始证据，
+-- evidence_refs 为 ARTEX 侧判定的精简证据摘要（供报告直接渲染）。
+CREATE TABLE IF NOT EXISTS finding_dynamic_validations (
+  id BIGSERIAL PRIMARY KEY,
+  task_id BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  finding_id BIGINT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+  status TEXT NOT NULL DEFAULT 'pending', -- pending|running|verdict|failed
+  verdict TEXT NOT NULL DEFAULT '',      -- confirmed|partially_confirmed|not_reproduced|blocked
+  container_id TEXT NOT NULL DEFAULT '',
+  image_digest TEXT NOT NULL DEFAULT '',
+  command_hash TEXT NOT NULL DEFAULT '',
+  plan JSONB NOT NULL DEFAULT '{}',
+  probe_traces JSONB NOT NULL DEFAULT '[]',
+  responses JSONB NOT NULL DEFAULT '[]',
+  evidence_refs JSONB NOT NULL DEFAULT '[]',
+  error TEXT NOT NULL DEFAULT '',
+  budget_ms BIGINT NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_finding_dynval_finding
+  ON finding_dynamic_validations(finding_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_finding_dynval_task
+  ON finding_dynamic_validations(task_id, status);

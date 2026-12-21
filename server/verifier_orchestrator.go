@@ -1,0 +1,379 @@
+package server
+
+// IAST dynamic-verification orchestration (立项 §6-§8, M0):
+//
+//   - POST /api/tasks/{id}/audit/findings/{fid}/dynamic-verify
+//     builds a verifier.Plan from the finding and the task's frozen
+//     audit_config.dynamic_verify; without {"confirm":true} it returns a
+//     preview, with confirm it persists a finding_dynamic_validations row and
+//     enqueues the run.
+//   - The run is executed serially against the cmd/verifier daemon (one at a
+//     time in M0) and the raw evidence is stored on the validation row. The
+//     verdict (confirmed / partially_confirmed / not_reproduced / blocked) is
+//     computed by ARTEX and, for confirmed/not_reproduced, applied to the
+//     finding via UpdateFindingVerification with method "iast".
+//
+// The daemon is addressed via ARTEX_VERIFIER_URL (default http://127.0.0.1:9393)
+// and authenticated with ARTEX_VERIFIER_TOKEN (Bearer).
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Autumn-27/artex/audit"
+	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/verifier"
+)
+
+const (
+	verifierDefaultURL        = "http://127.0.0.1:9393"
+	verifierEgressSinkPort    = 9394
+	verifierRunTimeoutMargin  = 30 * time.Second
+	verifierMaxTraceKB        = 1024
+	verifierMaxReplays        = 16
+	verifierAppJarContainer   = "/app/testapp.jar"
+	verifierAppHealthPath     = "/health"
+	verifierAppReadyTimeout   = 60 * time.Second
+	verifierEvidenceMaxReason = 4000
+)
+
+var (
+	errDynamicVerifyNotEnabled  = errors.New("该任务未启用 dynamic_verify")
+	errDynamicVerifyUnsupported = errors.New("finding 不满足动态验证条件")
+)
+
+// dynamicVerifyEntry maps a CWE to the replay request shape used by the M0
+// testapp and its payload templates (verifier/templates.go). Routes not
+// implemented by the testapp yield 404 at replay time, which surfaces as
+// "not_reproduced" — an honest result rather than a fake pass.
+var dynamicVerifyEntries = map[string]struct {
+	Method        string
+	Path          string
+	TaintPosition string
+	QueryParam    string
+	BodyTemplate  string
+}{
+	"CWE-78":   {Method: "GET", Path: "/exec", TaintPosition: "query", QueryParam: "cmd"},
+	"CWE-22":   {Method: "GET", Path: "/read", TaintPosition: "query", QueryParam: "file"},
+	"CWE-918":  {Method: "GET", Path: "/fetch", TaintPosition: "query", QueryParam: "url"},
+	"CWE-89":   {Method: "POST", Path: "/sql", TaintPosition: "body", BodyTemplate: `{"q":"$PAYLOAD"}`},
+	"CWE-502":  {Method: "POST", Path: "/deser", TaintPosition: "body", BodyTemplate: `$PAYLOAD`},
+	"CWE-79":   {Method: "GET", Path: "/echo", TaintPosition: "query", QueryParam: "q"},
+	"CWE-434":  {Method: "POST", Path: "/upload", TaintPosition: "body", BodyTemplate: `$PAYLOAD`},
+	"CWE-1321": {Method: "POST", Path: "/settings", TaintPosition: "body", BodyTemplate: `$PAYLOAD`},
+}
+
+// validateDynamicVerifyEligibility gates a finding for dynamic verification:
+// verification state, payload-template support, and M0 language support.
+func validateDynamicVerifyEligibility(finding *db.DBFinding, dv *audit.DynamicVerifyConfig) error {
+	switch strings.ToLower(strings.TrimSpace(finding.Verification)) {
+	case "", audit.VerificationUnverified, audit.VerificationCandidate, audit.VerificationConfirmed:
+	default:
+		return fmt.Errorf("%w: 当前 verification=%q（仅 unverified/candidate/confirmed 可动态验证）", errDynamicVerifyUnsupported, finding.Verification)
+	}
+	if !verifier.SupportedCWE(finding.CWEID) {
+		return fmt.Errorf("%w: CWE %s 尚无载荷模板", errDynamicVerifyUnsupported, finding.CWEID)
+	}
+	if !dynamicVerifyLanguageEligible(finding, dv) {
+		return fmt.Errorf("%w: M0 仅支持 Java 应用（路径不是 .java 且配置未声明 java）", errDynamicVerifyUnsupported)
+	}
+	return nil
+}
+
+func dynamicVerifyLanguageEligible(finding *db.DBFinding, dv *audit.DynamicVerifyConfig) bool {
+	if strings.HasSuffix(strings.ToLower(finding.CodePath), ".java") {
+		return true
+	}
+	for _, lang := range dv.Languages {
+		if lang == "java" {
+			return true
+		}
+	}
+	return false
+}
+
+// buildVerificationPlan turns a finding into an executable plan. It is pure
+// (no daemon interaction), so it is unit-testable. Returns the normalized
+// dynamic-verify config alongside the plan.
+func buildVerificationPlan(taskID int64, finding *db.DBFinding, auditConfig json.RawMessage) (*verifier.Plan, *audit.DynamicVerifyConfig, error) {
+	if finding == nil || finding.TaskID == nil || *finding.TaskID != taskID {
+		return nil, nil, errors.New("finding 不属于该任务")
+	}
+	var cfg audit.Config
+	raw := strings.TrimSpace(string(auditConfig))
+	if raw != "" && raw != "null" {
+		if err := json.Unmarshal(auditConfig, &cfg); err != nil {
+			return nil, nil, fmt.Errorf("解析 audit 配置失败: %w", err)
+		}
+	}
+	dv := audit.NormalizeDynamicVerifyConfig(cfg.DynamicVerify)
+	if dv == nil || !dv.Enabled {
+		return nil, dv, errDynamicVerifyNotEnabled
+	}
+	if err := validateDynamicVerifyEligibility(finding, dv); err != nil {
+		return nil, dv, err
+	}
+	if dv.App == nil || strings.TrimSpace(dv.App.Jar) == "" {
+		return nil, dv, errors.New("dynamic_verify.app.jar 未配置（daemon 宿主上的应用 jar 路径）")
+	}
+	entry, ok := dynamicVerifyEntries[finding.CWEID]
+	if !ok {
+		return nil, dv, fmt.Errorf("%w: CWE %s 无入口模板", errDynamicVerifyUnsupported, finding.CWEID)
+	}
+
+	token := verifier.TaintToken()
+	port := dv.App.Port
+	budget := &verifier.Budget{
+		TimeoutNS:  time.Duration(dv.Budget.TimeoutS) * time.Second,
+		MemoryMB:   int64(dv.Budget.MemoryMB),
+		CPUs:       1,
+		MaxReplays: verifierMaxReplays,
+		MaxTraceKB: verifierMaxTraceKB,
+	}
+	plan := &verifier.Plan{
+		ProtocolVersion: verifier.ProtocolVersion,
+		RunID:           fmt.Sprintf("dynv-%d-%d-%d", taskID, finding.ID, time.Now().UnixNano()),
+		FindingID:       finding.ID,
+		TaskID:          taskID,
+		CWE:             finding.CWEID,
+		Image:           verifier.ImageRef{Name: dv.Image},
+		App: verifier.AppSpec{
+			Command:      []string{"java", "-jar", verifierAppJarContainer, strconv.Itoa(port)},
+			Port:         port,
+			HealthPath:   verifierAppHealthPath,
+			ReadyTimeout: verifierAppReadyTimeout,
+			Files:        map[string]string{verifierAppJarContainer: dv.App.Jar},
+		},
+		Entry: verifier.EntrySpec{
+			Method:        entry.Method,
+			Path:          entry.Path,
+			BodyTemplate:  entry.BodyTemplate,
+			TaintPosition: entry.TaintPosition,
+			QueryParam:    entry.QueryParam,
+		},
+		Payloads: verifier.PayloadsForFinding(finding.CWEID, token),
+		Probe: verifier.ProbeSpec{
+			AgentPathOnHost:      dv.App.AgentJar,
+			AgentPathInContainer: "/opt/verifier-agent.jar",
+		},
+		Egress: verifier.EgressSpec{Mode: "none", SinkPort: verifierEgressSinkPort},
+		Budget: *budget,
+		Token:  token,
+		Source: verifier.SourceRef{Kind: "path", LocalPath: cfg.LocalPath},
+		Notes: []string{
+			fmt.Sprintf("finding %d: %s %s:%d (verification=%s)", finding.ID, finding.CWEID, finding.CodePath, finding.CodeLine, finding.Verification),
+			"IAST M0：镜像需在 daemon 宿主本地（allowlist 按名字匹配），应用为预构建 jar",
+		},
+	}
+	return plan, dv, nil
+}
+
+// ---------------------------------------------------------------- daemon ----
+
+func verifierDaemonEnv() (baseURL, token string) {
+	baseURL = strings.TrimRight(strings.TrimSpace(os.Getenv("ARTEX_VERIFIER_URL")), "/")
+	if baseURL == "" {
+		baseURL = verifierDefaultURL
+	}
+	token = strings.TrimSpace(os.Getenv("ARTEX_VERIFIER_TOKEN"))
+	return baseURL, token
+}
+
+// postVerify sends one plan to the daemon and returns the raw evidence.
+// A non-2xx response (daemon rejected the plan, e.g. image not allowlisted) is
+// surfaced as an error carrying the daemon's reason.
+func postVerify(ctx context.Context, plan *verifier.Plan) (*verifier.RunResult, error) {
+	baseURL, token := verifierDaemonEnv()
+	if token == "" {
+		return nil, errors.New("未配置 ARTEX_VERIFIER_TOKEN（daemon 控制令牌）")
+	}
+	body, err := json.Marshal(plan)
+	if err != nil {
+		return nil, fmt.Errorf("编码验证计划失败: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/v1/verify", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("daemon 不可达（%s）: %w", baseURL, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		payload, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		return nil, fmt.Errorf("daemon 拒绝计划（HTTP %d）: %s", resp.StatusCode, strings.TrimSpace(string(payload)))
+	}
+	var out verifier.RunResult
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, fmt.Errorf("解析 daemon 结果失败: %w", err)
+	}
+	return &out, nil
+}
+
+// ---------------------------------------------------------------- verdict ----
+
+// computeDynamicVerdict maps raw daemon evidence to the 立项 §6 verdict table:
+//
+//	confirmed             = sink 命中 token 且存在外部可观测差异（响应/错误/回连）
+//	partially_confirmed   = sink 命中 token 但无外部可观测差异
+//	not_reproduced        = 未触达 sink（入口不可达 / 被 sanitizer 拦截）
+//	blocked               = 运行失败（daemon 错误、镜像/探针问题）
+func computeDynamicVerdict(res *verifier.RunResult) (verdict, reason string, evidence []map[string]any) {
+	if res == nil {
+		return db.DynamicVerdictBlocked, "daemon 无响应", nil
+	}
+	if res.Status != "completed" {
+		reason := strings.TrimSpace(res.Error)
+		if reason == "" {
+			reason = "run status=" + res.Status
+		}
+		if len(reason) > verifierEvidenceMaxReason {
+			reason = reason[:verifierEvidenceMaxReason]
+		}
+		return db.DynamicVerdictBlocked, reason,
+			[]map[string]any{{"type": "iast-run-failed", "status": res.Status}}
+	}
+	sinkHits := 0
+	for _, tr := range res.Traces {
+		if tr.HasToken {
+			sinkHits++
+		}
+	}
+	diff := dynamicResponsesDiffer(res.Responses)
+	egress := len(res.Egress) > 0
+	evidence = []map[string]any{
+		{
+			"type":            "iast-summary",
+			"token_sink_hits": sinkHits,
+			"traces":          len(res.Traces),
+			"response_diff":   diff,
+			"egress_attempts": len(res.Egress),
+			"log_tail_len":    len(res.LogTail),
+		},
+	}
+	switch {
+	case sinkHits > 0 && (diff || egress):
+		return db.DynamicVerdictConfirmed, "sink 命中 token 且存在外部可观测差异（响应/回连）", evidence
+	case sinkHits > 0:
+		return db.DynamicVerdictPartiallyConfirmed, "sink 命中 token 但无外部可观测差异", evidence
+	default:
+		return db.DynamicVerdictNotReproduced, "未复现：入口不可达或 sink 未触达（可能被 sanitizer 拦截）", evidence
+	}
+}
+
+// dynamicResponsesDiffer compares variant responses against the baseline
+// (payload_id == "").
+func dynamicResponsesDiffer(responses []verifier.ResponseRecord) bool {
+	var baseline *verifier.ResponseRecord
+	for i := range responses {
+		if responses[i].PayloadID == "" {
+			baseline = &responses[i]
+			break
+		}
+	}
+	if baseline == nil {
+		return false
+	}
+	for _, r := range responses {
+		if r.PayloadID == "" {
+			continue
+		}
+		if r.Status != baseline.Status || r.BodyHash != baseline.BodyHash {
+			return true
+		}
+	}
+	return false
+}
+
+// ---------------------------------------------------------------- runner ----
+
+// runVerification executes one persisted validation serially (M0: one daemon
+// run at a time), stores raw evidence, computes the verdict, and applies it to
+// the finding when the verdict changes it. All DB writes after the run use a
+// fresh background context so a request/run timeout never loses the evidence.
+func (s *Server) runVerification(v *db.DynamicValidation, plan *verifier.Plan) {
+	ctx, cancel := context.WithTimeout(s.ctx, time.Duration(plan.Budget.TimeoutNS)+verifierRunTimeoutMargin)
+	defer cancel()
+
+	_ = s.m.pg.MarkDynamicValidationRunning(ctx, v.ID)
+	res, err := postVerify(ctx, plan)
+	if err != nil {
+		_ = s.m.pg.FailDynamicValidation(context.Background(), v.ID, err.Error())
+		return
+	}
+
+	verdict, reason, evidence := computeDynamicVerdict(res)
+	tracesJSON, _ := json.Marshal(res.Traces)
+	responsesJSON, _ := json.Marshal(res.Responses)
+	evidenceJSON, _ := json.Marshal(evidence)
+	if err := s.m.pg.CompleteDynamicValidation(
+		context.Background(), v.ID, verdict,
+		tracesJSON, responsesJSON, evidenceJSON,
+		res.ContainerID, res.ImageDigest, res.CommandHash, reason,
+	); err != nil {
+		// Evidence storage is the audit trail; verdict application below still runs.
+		s.logf("dynamic-verify: persist result failed: %v", err)
+	}
+
+	reasonForFinding := fmt.Sprintf(
+		"IAST 动态验证（run %s，验证记录 %d）：%s；原始证据见 dynamic-validations/%d",
+		res.RunID, v.ID, reason, v.ID)
+	if len(reasonForFinding) > verifierEvidenceMaxReason {
+		reasonForFinding = reasonForFinding[:verifierEvidenceMaxReason]
+	}
+	switch verdict {
+	case db.DynamicVerdictConfirmed:
+		confidence := 0.95
+		if err := s.m.pg.UpdateFindingVerification(
+			context.Background(), plan.TaskID, plan.FindingID,
+			audit.VerificationConfirmed, audit.MethodIAST, reasonForFinding, "", &confidence,
+		); err != nil {
+			s.logf("dynamic-verify: apply confirmed verdict failed: %v", err)
+		}
+	case db.DynamicVerdictNotReproduced:
+		if err := s.m.pg.UpdateFindingVerification(
+			context.Background(), plan.TaskID, plan.FindingID,
+			audit.VerificationRefuted, audit.MethodIAST, reasonForFinding, reason, nil,
+		); err != nil {
+			s.logf("dynamic-verify: apply not_reproduced verdict failed: %v", err)
+		}
+	}
+}
+
+// enqueueVerification persists the validation row and starts the serial run.
+func (s *Server) enqueueVerification(ctx context.Context, t *Task, findingID int64, plan *verifier.Plan) (*db.DynamicValidation, error) {
+	taskID, err := parseTaskID(t.ID)
+	if err != nil {
+		return nil, err
+	}
+	planJSON, _ := json.Marshal(plan)
+	v, err := s.m.pg.CreateDynamicValidation(ctx, taskID, findingID, planJSON, plan.Budget.TimeoutNS.Milliseconds())
+	if err != nil {
+		return nil, err
+	}
+	go func() {
+		s.verifierMu.Lock()
+		defer s.verifierMu.Unlock()
+		s.runVerification(v, plan)
+	}()
+	return v, nil
+}
+
+func (s *Server) logf(format string, args ...any) {
+	// Package-level log (routed to the log sink) — the server keeps no logger
+	// field; every subsystem logs via the standard logger with a [tag].
+	log.Printf("[verifier] "+format, args...)
+}

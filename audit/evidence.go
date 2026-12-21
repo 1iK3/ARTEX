@@ -160,6 +160,9 @@ const (
 	MethodCrossEngine      = "cross_engine"
 	MethodDesignValidation = "design_validation"
 	MethodManual           = "manual"
+	// MethodIAST marks verdicts from the IAST dynamic-verification runtime
+	// (finding_dynamic_validations + cmd/verifier daemon).
+	MethodIAST = "iast"
 )
 
 // Sanitizer verdicts.
@@ -204,7 +207,7 @@ func ValidVerificationStatus(s string) bool {
 func ValidVerificationMethod(s string) bool {
 	switch s {
 	case MethodTaintTrace, MethodAlternativePath, MethodCrossEngine,
-		MethodDesignValidation, MethodManual:
+		MethodDesignValidation, MethodManual, MethodIAST:
 		return true
 	}
 	return false

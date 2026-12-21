@@ -52,6 +52,12 @@ type Server struct {
 	// free slots off the same snapshot and over-promote past the limit.
 	concMu sync.Mutex
 
+	// verifierMu serializes IAST verification runs against the local verifier
+	// daemon: M0 keeps one sanitized recon container at a time (the daemon also
+	// guards this; the server-side lock keeps queued runs FIFO instead of
+	// stacking goroutines on the daemon socket).
+	verifierMu sync.Mutex
+
 	cfgMu     sync.Mutex
 	chatAgent *agent.ChatAgent // conversational runner for the chat page; nil w/o LLM
 	// llmProv is the fully-decorated global provider (recorder + failover chain)
@@ -720,6 +726,14 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/tasks/{id}/audit/progress", s.auditProgress)
 	mux.HandleFunc("GET /api/tasks/{id}/audit/report", s.auditReport)
 	mux.HandleFunc("POST /api/tasks/{id}/audit/findings/verification-batch", s.auditFindingVerificationBatch)
+	// IAST dynamic verification (立项 §8): preview/confirm, batch, latest,
+	// detail and rerun. The detail route has more segments than the batch route
+	// so the mux prefers it correctly.
+	mux.HandleFunc("POST /api/tasks/{id}/audit/findings/{fid}/dynamic-verify", s.auditDynamicVerifyStart)
+	mux.HandleFunc("POST /api/tasks/{id}/audit/findings/dynamic-verify-batch", s.auditDynamicVerifyBatch)
+	mux.HandleFunc("GET /api/tasks/{id}/audit/findings/dynamic-verify", s.auditDynamicVerifyLatest)
+	mux.HandleFunc("GET /api/tasks/{id}/audit/findings/dynamic-verify/{vid}", s.auditDynamicVerifyDetail)
+	mux.HandleFunc("POST /api/tasks/{id}/audit/findings/dynamic-verify/{vid}/rerun", s.auditDynamicVerifyRerun)
 	mux.HandleFunc("GET /api/tasks/{id}/audit/source/file", s.auditSourceFile)
 	mux.HandleFunc("GET /api/audit/capabilities", s.auditCapabilities)
 	mux.HandleFunc("GET /api/worker-backends", s.workerBackends)
