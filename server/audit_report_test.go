@@ -279,6 +279,131 @@ func TestRenderAuditReport(t *testing.T) {
 	}
 }
 
+func TestAuditReportDynamicVerificationSection(t *testing.T) {
+	const snapshotPath = "C:\\secret-artex\\work\\tasks\\42\\audit\\source"
+	session := &db.AuditSession{
+		ID: 7, TaskID: 42, Status: db.AuditStatusDone,
+		SourceType: "git", SourceRef: "https://example.com/repo.git",
+		SnapshotPath: snapshotPath,
+		Depth:        audit.DepthQuick, Backend: audit.EngineCodeGraph,
+		Round: 1, MaxRounds: 1, Languages: []string{"java"},
+		Engines: json.RawMessage(`{"codegraph":"auto"}`),
+	}
+	task := &Task{ID: "42", Name: "演示应用", Description: "演示"}
+
+	validations := []*db.DynamicValidation{
+		{ID: 2, TaskID: 42, FindingID: 11, Status: db.DynamicValidationVerdict,
+			Verdict: db.DynamicVerdictConfirmed, ContainerID: "abc123",
+			ImageDigest: "sha256:feed", CommandHash: "deadbeef",
+			Plan:        json.RawMessage(`{"cwe":"CWE-78","run_id":"dynv-42-11-1"}`),
+			ProbeTraces: json.RawMessage(`[{"sink":"Runtime.exec","has_token":true}]`),
+			Responses:   json.RawMessage(`[{"payload_id":"","status":200},{"payload_id":"v1","status":500}]`),
+			BudgetMS:    60000,
+			CreatedAt:   time.Date(2026, time.December, 21, 2, 0, 0, 0, time.UTC),
+		},
+		{ID: 1, TaskID: 42, FindingID: 12, Status: db.DynamicValidationVerdict,
+			Verdict: db.DynamicVerdictNotReproduced, Error: "no sink hit",
+			Plan:        json.RawMessage(`{"cwe":"CWE-89"}`),
+			ProbeTraces: json.RawMessage(`[]`), Responses: json.RawMessage(`[]`),
+			CreatedAt: time.Date(2026, time.December, 21, 1, 0, 0, 0, time.UTC),
+		},
+	}
+
+	in := auditReportInput{
+		Task: task, Session: session,
+		Plan:               audit.Plan{Depth: audit.DepthQuick, Languages: []string{"java"}},
+		DynamicValidations: validations,
+		GeneratedAt:        time.Date(2026, time.December, 21, 3, 0, 0, 0, time.UTC),
+		RedactPaths:        []string{snapshotPath, "C:\\secret-artex\\work"},
+	}
+
+	md, raw, err := renderAuditReport(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var report auditReportJSON
+	if err := json.Unmarshal(raw, &report); err != nil {
+		t.Fatal(err)
+	}
+	dyn := report.DynamicVerification
+	if len(dyn) != 2 {
+		t.Fatalf("dynamic_verification = %d rows, want 2", len(dyn))
+	}
+	// Newest validation first.
+	if dyn[0].ID != 2 || dyn[1].ID != 1 {
+		t.Fatalf("dynamic_verification order = %d,%d want 2,1", dyn[0].ID, dyn[1].ID)
+	}
+	if dyn[0].FindingID != 11 || dyn[0].CWE != "CWE-78" || dyn[0].Verdict != db.DynamicVerdictConfirmed {
+		t.Fatalf("dyn[0] = %+v", dyn[0])
+	}
+	if dyn[0].Status != db.DynamicValidationVerdict || dyn[0].ContainerID != "abc123" ||
+		dyn[0].ImageDigest != "sha256:feed" || dyn[0].CommandHash != "deadbeef" {
+		t.Fatalf("dyn[0] identity fields = %+v", dyn[0])
+	}
+	if dyn[0].TraceCount != 1 || dyn[0].ResponseCount != 2 || dyn[0].BudgetMS != 60000 {
+		t.Fatalf("dyn[0] counts = %+v", dyn[0])
+	}
+	if dyn[0].CreatedAt != "2026-12-21T02:00:00Z" {
+		t.Fatalf("dyn[0] created_at = %q", dyn[0].CreatedAt)
+	}
+	if dyn[1].Verdict != db.DynamicVerdictNotReproduced || dyn[1].Error != "no sink hit" ||
+		dyn[1].TraceCount != 0 || dyn[1].ResponseCount != 0 {
+		t.Fatalf("dyn[1] = %+v", dyn[1])
+	}
+
+	// Markdown section: table row for #11 with verdict, and empty-state copy.
+	if !strings.Contains(md, "## 动态验证") {
+		t.Fatal("markdown lacks 动态验证 section")
+	}
+	if !strings.Contains(md, "#11") || !strings.Contains(md, db.DynamicVerdictConfirmed) {
+		t.Fatalf("markdown lacks confirmed row for #11:\n%s", md)
+	}
+	if !strings.Contains(md, "deadbeef") {
+		t.Fatalf("markdown lacks command hash:\n%s", md)
+	}
+
+	// Redaction applies to identity fields (container id carrying a workspace path).
+	in2 := in
+	in2.DynamicValidations = []*db.DynamicValidation{
+		{ID: 3, TaskID: 42, FindingID: 11, Status: db.DynamicValidationFailed,
+			Error: "boom", ContainerID: "abc" + snapshotPath + "def",
+			CreatedAt: time.Date(2026, time.December, 21, 4, 0, 0, 0, time.UTC)},
+	}
+	md2, raw2, err := renderAuditReport(in2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var report2 auditReportJSON
+	if err := json.Unmarshal(raw2, &report2); err != nil {
+		t.Fatal(err)
+	}
+	if report2.DynamicVerification[0].ContainerID != "abc[redacted-path]def" {
+		t.Fatalf("redacted container id = %q", report2.DynamicVerification[0].ContainerID)
+	}
+	if strings.Contains(md2, snapshotPath) {
+		t.Fatal("markdown leaks snapshot path in dynamic verification section")
+	}
+
+	// No validations: empty JSON array plus the not-executed copy in markdown.
+	in3 := in
+	in3.DynamicValidations = nil
+	md3, raw3, err := renderAuditReport(in3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var report3 auditReportJSON
+	if err := json.Unmarshal(raw3, &report3); err != nil {
+		t.Fatal(err)
+	}
+	if len(report3.DynamicVerification) != 0 {
+		t.Fatalf("empty dynamic_verification = %+v", report3.DynamicVerification)
+	}
+	if !strings.Contains(md3, "未执行 IAST 动态验证") {
+		t.Fatalf("markdown empty-state copy missing:\n%s", md3)
+	}
+}
+
 func TestAuditReportEngineQueryRecordsUnavailable(t *testing.T) {
 	session := &db.AuditSession{
 		Backend: "fallback", Engines: json.RawMessage(`{"codegraph":"required","codeql":"auto","joern":"off"}`),

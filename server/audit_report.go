@@ -21,19 +21,20 @@ import (
 // Markdown/JSON audit report. Keeping it pure makes severity ordering and output
 // determinism unit-testable without PostgreSQL.
 type auditReportInput struct {
-	Task         *Task
-	Session      *db.AuditSession
-	Plan         audit.Plan
-	Phases       []db.AuditPhase
-	CoverageRows []db.AuditCoverage
-	Findings     []*db.DBFinding
-	Rounds       []db.AuditRound
-	Hypotheses   []db.AuditHypothesis
-	EngineJobs   []db.AuditEngineJob
-	Gates        map[string]audit.GateResult
-	Status       string
-	GeneratedAt  time.Time
-	RedactPaths  []string
+	Task               *Task
+	Session            *db.AuditSession
+	Plan               audit.Plan
+	Phases             []db.AuditPhase
+	CoverageRows       []db.AuditCoverage
+	Findings           []*db.DBFinding
+	Rounds             []db.AuditRound
+	Hypotheses         []db.AuditHypothesis
+	EngineJobs         []db.AuditEngineJob
+	DynamicValidations []*db.DynamicValidation
+	Gates              map[string]audit.GateResult
+	Status             string
+	GeneratedAt        time.Time
+	RedactPaths        []string
 }
 
 type auditReportSource struct {
@@ -183,7 +184,29 @@ type auditReportJSON struct {
 	Gaps         auditReportGaps             `json:"gaps"`
 	Limitations  []string                    `json:"limitations"`
 	CWESemantics string                      `json:"cwe_semantics"`
-	GeneratedAt  string                      `json:"generated_at"`
+	// DynamicVerification records IAST dynamic-verification runs for this task
+	// (finding_dynamic_validations), newest first. Empty when the task never
+	// used dynamic verification — the field stays present for a stable shape.
+	DynamicVerification []auditReportDynamicValidation `json:"dynamic_verification"`
+	GeneratedAt         string                         `json:"generated_at"`
+}
+
+// auditReportDynamicValidation is the report-safe summary of one
+// finding_dynamic_validations row (raw evidence stays in the DB).
+type auditReportDynamicValidation struct {
+	ID            int64  `json:"id"`
+	FindingID     int64  `json:"finding_id"`
+	CWE           string `json:"cwe"`
+	Status        string `json:"status"`
+	Verdict       string `json:"verdict"`
+	ContainerID   string `json:"container_id,omitempty"`
+	ImageDigest   string `json:"image_digest,omitempty"`
+	CommandHash   string `json:"command_hash,omitempty"`
+	Error         string `json:"error,omitempty"`
+	BudgetMS      int64  `json:"budget_ms"`
+	TraceCount    int    `json:"trace_count"`
+	ResponseCount int    `json:"response_count"`
+	CreatedAt     string `json:"created_at"`
 }
 
 // buildAuditReport loads the remaining report inputs (findings, rounds,
@@ -212,6 +235,10 @@ func (s *Server) buildAuditReport(ctx context.Context, t *Task, session *db.Audi
 	if err != nil {
 		return "", nil, fmt.Errorf("读取轮次失败: %w", err)
 	}
+	dynValidations, err := s.m.pg.ListDynamicValidations(ctx, session.TaskID, 100, 0)
+	if err != nil {
+		return "", nil, fmt.Errorf("读取动态验证记录失败: %w", err)
+	}
 	redact := make([]string, 0, 3)
 	redact = addAuditRedactPath(redact, session.SnapshotPath)
 	redact = addAuditRedactPath(redact, s.m.dir)
@@ -222,7 +249,8 @@ func (s *Server) buildAuditReport(ctx context.Context, t *Task, session *db.Audi
 		Task: t, Session: session, Plan: auditPlanFromSession(session),
 		Phases: phases, CoverageRows: rows, Findings: findings,
 		Rounds: rounds, Hypotheses: hypotheses, EngineJobs: engineJobs,
-		Gates: gates, Status: status, GeneratedAt: generatedAt, RedactPaths: redact,
+		DynamicValidations: dynValidations,
+		Gates:              gates, Status: status, GeneratedAt: generatedAt, RedactPaths: redact,
 	})
 }
 
@@ -316,6 +344,7 @@ func renderAuditReport(in auditReportInput) (string, json.RawMessage, error) {
 	phases := buildAuditReportPhases(in.Phases, in.RedactPaths)
 	hypotheses := buildAuditReportHypotheses(in.Hypotheses, in.RedactPaths)
 	engines := buildAuditReportEngines(in.Session, in.EngineJobs, in.RedactPaths)
+	dynamicVerification := buildAuditReportDynamicVerifications(in.DynamicValidations, in.RedactPaths)
 	coverage := audit.ComputeCoverage(plan, auditCoverageRows(in.CoverageRows))
 	gates := in.Gates
 	if gates == nil {
@@ -340,7 +369,8 @@ func renderAuditReport(in auditReportInput) (string, json.RawMessage, error) {
 		source: source, findings: findings, categories: categories, phases: phases,
 		hypotheses: hypotheses, engines: engines, coverage: coverage, gates: gates,
 		scope: scope, method: method, risk: risk, gaps: gaps, limitations: limitations,
-		cweSemantics: auditReportCWESemantics(), status: status, generatedAt: generatedAt,
+		dynamicVerification: dynamicVerification,
+		cweSemantics:        auditReportCWESemantics(), status: status, generatedAt: generatedAt,
 	})
 
 	report := auditReportJSON{
@@ -350,7 +380,8 @@ func renderAuditReport(in auditReportInput) (string, json.RawMessage, error) {
 		Scope: scope, Method: method, Risk: risk, Gates: gates, Coverage: coverage,
 		Engines: engines, Findings: categories, Phases: phases, Hypotheses: hypotheses,
 		Gaps: gaps, Limitations: limitations, CWESemantics: auditReportCWESemantics(),
-		GeneratedAt: generatedAt.Format(time.RFC3339),
+		DynamicVerification: dynamicVerification,
+		GeneratedAt:         generatedAt.Format(time.RFC3339),
 	}
 	raw, err := json.MarshalIndent(report, "", "  ")
 	if err != nil {
@@ -360,22 +391,23 @@ func renderAuditReport(in auditReportInput) (string, json.RawMessage, error) {
 }
 
 type auditReportMarkdownData struct {
-	source       auditReportSource
-	findings     []auditReportFinding
-	categories   auditReportFindings
-	phases       []auditReportPhase
-	hypotheses   []auditReportHypothesis
-	engines      auditReportEngines
-	coverage     audit.CoverageCounts
-	gates        map[string]audit.GateResult
-	scope        auditReportScope
-	method       []string
-	risk         auditReportRisk
-	gaps         auditReportGaps
-	limitations  []string
-	cweSemantics string
-	status       string
-	generatedAt  time.Time
+	source              auditReportSource
+	findings            []auditReportFinding
+	categories          auditReportFindings
+	phases              []auditReportPhase
+	hypotheses          []auditReportHypothesis
+	engines             auditReportEngines
+	coverage            audit.CoverageCounts
+	gates               map[string]audit.GateResult
+	scope               auditReportScope
+	method              []string
+	risk                auditReportRisk
+	gaps                auditReportGaps
+	limitations         []string
+	dynamicVerification []auditReportDynamicValidation
+	cweSemantics        string
+	status              string
+	generatedAt         time.Time
 }
 
 func renderAuditMarkdown(in auditReportInput, data auditReportMarkdownData) string {
@@ -550,6 +582,30 @@ func renderAuditMarkdown(in auditReportInput, data auditReportMarkdownData) stri
 				inlineMarkdown(hypothesis.Status), hypothesis.Attempts, inlineMarkdown(hypothesis.Evidence))
 		}
 		b.WriteString("\n")
+	}
+
+	b.WriteString("## 动态验证\n")
+	if len(data.dynamicVerification) == 0 {
+		b.WriteString("本任务未执行 IAST 动态验证（动态验证不改变静态口径，仅增强判定）。\n\n")
+	} else {
+		b.WriteString("| # | Finding | CWE | 状态 | 结论 | 证据 | 记录 ID |\n|---|---|---|---|---|---|---|\n")
+		for i, dyn := range data.dynamicVerification {
+			evidence := fmt.Sprintf("%d 探针 / %d 响应", dyn.TraceCount, dyn.ResponseCount)
+			if dyn.CommandHash != "" {
+				evidence += fmt.Sprintf(" / `%s`", inlineMarkdown(dyn.CommandHash))
+			}
+			row := "—"
+			if dyn.Verdict != "" {
+				row = inlineMarkdown(dyn.Verdict)
+			}
+			fmt.Fprintf(&b, "| %d | #%d | %s | %s | %s | %s | %d |\n",
+				i+1, dyn.FindingID, inlineMarkdown(dyn.CWE),
+				inlineMarkdown(firstNonBlank(dyn.Status, "pending")), row, evidence, dyn.ID)
+		}
+		b.WriteString("\n")
+		if data.cweSemantics == "" {
+			b.WriteString("- 结论由确定性规则计算（sink 命中 + token/响应差异/egress 回调），不回写 `cwe_semantics` 口径。\n\n")
+		}
 	}
 
 	b.WriteString("## 门禁\n")
@@ -839,6 +895,53 @@ func buildAuditReportPhases(phases []db.AuditPhase, redactPaths []string) []audi
 	}
 	sort.Slice(out, func(i, j int) bool { return auditPhaseNumber(out[i].Phase) < auditPhaseNumber(out[j].Phase) })
 	return out
+}
+
+// buildAuditReportDynamicVerifications summarizes finding_dynamic_validations
+// rows for the report (newest first). Raw probe/response JSON stays in the DB;
+// the report keeps counts plus the deterministic execution-identity fields.
+func buildAuditReportDynamicVerifications(validations []*db.DynamicValidation, redactPaths []string) []auditReportDynamicValidation {
+	out := make([]auditReportDynamicValidation, 0, len(validations))
+	for _, v := range validations {
+		if v == nil {
+			continue
+		}
+		cwe := ""
+		if len(v.Plan) > 0 {
+			var plan struct {
+				CWE string `json:"cwe"`
+			}
+			if json.Unmarshal(v.Plan, &plan) == nil {
+				cwe = plan.CWE
+			}
+		}
+		out = append(out, auditReportDynamicValidation{
+			ID: v.ID, FindingID: v.FindingID, CWE: cwe,
+			Status: v.Status, Verdict: v.Verdict,
+			ContainerID:   sanitizeAuditText(v.ContainerID, redactPaths),
+			ImageDigest:   sanitizeAuditText(v.ImageDigest, redactPaths),
+			CommandHash:   sanitizeAuditText(v.CommandHash, redactPaths),
+			Error:         sanitizeAuditText(v.Error, redactPaths),
+			BudgetMS:      v.BudgetMS,
+			TraceCount:    jsonArrayLen(v.ProbeTraces),
+			ResponseCount: jsonArrayLen(v.Responses),
+			CreatedAt:     v.CreatedAt.UTC().Format(time.RFC3339),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID > out[j].ID })
+	return out
+}
+
+// jsonArrayLen counts elements of a JSONB array payload; 0 for empty/invalid.
+func jsonArrayLen(raw json.RawMessage) int {
+	if len(raw) == 0 {
+		return 0
+	}
+	var items []json.RawMessage
+	if json.Unmarshal(raw, &items) != nil {
+		return 0
+	}
+	return len(items)
 }
 
 func buildAuditReportHypotheses(hypotheses []db.AuditHypothesis, redactPaths []string) []auditReportHypothesis {
