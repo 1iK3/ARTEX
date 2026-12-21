@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -19,20 +20,45 @@ import (
 
 // containerSpec is the docker run surface (argv-only).
 type containerSpec struct {
-	Name      string
-	Network   string
-	Image     string
-	Command   []string
-	Env       map[string]string
-	MountsRO  []string // host:container:ro
-	MountsRW  []string // host:container:rw
-	MemoryMB  int64
-	CPUs      float64
-	User      string
+	Name       string
+	Network    string
+	Image      string
+	EntryPoint string // non-empty: image entrypoint is skipped, process is spec.Command
+	Command    []string
+	Env        map[string]string
+	MountsRO   []string // host:container:ro
+	MountsRW   []string // host:container:rw
+	MemoryMB   int64
+	CPUs       float64
+	User       string
+}
+
+// probeMounts returns the read-only mounts for the agent jar plus its
+// bootstrap helper. The agent resolves verifier-boot.jar next to its own jar,
+// so the helper is mounted in the same container directory.
+func probeMounts(p verifier.ProbeSpec) []string {
+	mounts := []string{p.AgentPathOnHost + ":" + p.AgentPathInContainer + ":ro"}
+	if p.AgentBootPathOnHost != "" {
+		// Container paths are always POSIX, even when the daemon runs on
+		// Windows (filepath would emit backslashes into the -v argument).
+		bootInContainer := path.Join(path.Dir(p.AgentPathInContainer), "verifier-boot.jar")
+		mounts = append(mounts, p.AgentBootPathOnHost+":"+bootInContainer+":ro")
+	}
+	return mounts
+}
+
+// appFileMounts converts AppSpec.Files (container path -> host path) into
+// docker -v strings. Docker binds host:container, so the value comes first.
+func appFileMounts(files map[string]string) []string {
+	mounts := make([]string, 0, len(files))
+	for ctr, host := range files {
+		mounts = append(mounts, host+":"+ctr+":ro")
+	}
+	return mounts
 }
 
 // runVerification executes one plan end to end and returns raw evidence. It
-// never returns an error for a *completed* run — infra failures surface as
+// never returns an error for a *completed* run 鈥?infra failures surface as
 // Status=blocked so ARTEX can explain them without touching the finding.
 func runVerification(ctx context.Context, d dockerRunner, cfg Config, p *verifier.Plan) *verifier.RunResult {
 	res := &verifier.RunResult{
@@ -59,85 +85,94 @@ func runVerification(ctx context.Context, d dockerRunner, cfg Config, p *verifie
 	if p.Egress.Mode == "none" {
 		sink = newEgressSink(p.Egress.SinkPort)
 		if err := sink.start(); err != nil {
-			return blocked(res, fmt.Sprintf("egress sink: %v", err))
+			return blocked(ctx, d, res, fmt.Sprintf("egress sink: %v", err))
 		}
 		defer sink.close()
 	}
 
 	if err := os.MkdirAll(outDir, 0o777); err != nil {
-		return blocked(res, fmt.Sprintf("out dir: %v", err))
+		return blocked(ctx, d, res, fmt.Sprintf("out dir: %v", err))
 	}
 	_ = os.Chmod(outDir, 0o777) // nonroot container user must write traces
 
 	netID, err := networkCreate(ctx, d, netName)
 	if err != nil {
-		return blocked(res, fmt.Sprintf("network create: %v", err))
+		return blocked(ctx, d, res, fmt.Sprintf("network create: %v", err))
 	}
 
 	gateway, err := bridgeGatewayIP(ctx, d, netID)
 	if err != nil {
-		return blocked(res, fmt.Sprintf("network gateway: %v", err))
+		return blocked(ctx, d, res, fmt.Sprintf("network gateway: %v", err))
 	}
 	iso := &isolation{bridgeIface: hostBridgeIface(netID), gatewayIP: gateway, sinkPort: p.Egress.SinkPort}
 	if err := iso.setup(ctx); err != nil {
-		return blocked(res, fmt.Sprintf("isolation: %v", err))
+		return blocked(ctx, d, res, fmt.Sprintf("isolation: %v", err))
 	}
 	defer iso.teardown(context.Background())
 
-	// Probe + app mounts.
-	mountsRO := []string{
-		p.Probe.AgentPathOnHost + ":" + p.Probe.AgentPathInContainer + ":ro",
-	}
-	for host, ctr := range p.App.Files {
-		mountsRO = append(mountsRO, host+":"+ctr+":ro")
-	}
+	// Probe + app mounts. AppSpec.Files maps container path -> host path;
+	// docker binds host:container, so the string is value:key:ro.
+	mountsRO := probeMounts(p.Probe)
+	mountsRO = append(mountsRO, appFileMounts(p.App.Files)...)
 	env := map[string]string{
-		"JAVA_TOOL_OPTIONS":    "-javaagent:" + p.Probe.AgentPathInContainer + "=" + p.Probe.Opts,
-		"VERIFIER_TRACE_FILE":  "/verifier-out/traces.jsonl",
+		"JAVA_TOOL_OPTIONS":   "-javaagent:" + p.Probe.AgentPathInContainer + "=" + p.Probe.Opts,
+		"VERIFIER_TRACE_FILE": "/verifier-out/traces.jsonl",
 	}
 	for k, v := range p.App.Env {
 		env[k] = v
 	}
+	entryPoint, command := "", p.App.Command
+	if len(command) > 0 {
+		entryPoint, command = command[0], command[1:]
+	}
 	spec := &containerSpec{
-		Name:     ctrName,
-		Network:  netName,
-		Image:    p.Image.Name,
-		Command:  p.App.Command,
-		Env:      env,
-		MountsRO: mountsRO,
-		MountsRW: []string{outDir + ":/verifier-out:rw"},
-		MemoryMB: p.Budget.MemoryMB,
-		CPUs:     p.Budget.CPUs,
-		User:     "65534:65534", // nobody
+		Name:       ctrName,
+		Network:    netName,
+		Image:      p.Image.Name,
+		EntryPoint: entryPoint,
+		Command:    command,
+		Env:        env,
+		MountsRO:   mountsRO,
+		MountsRW:   []string{outDir + ":/verifier-out:rw"},
+		MemoryMB:   int64(p.Budget.MemoryMB),
+		CPUs:       p.Budget.CPUs,
+		User:       "65534:65534", // nobody
 	}
 	cid, err := containerCreateStart(ctx, d, spec)
 	if err != nil {
-		return blocked(res, fmt.Sprintf("container start: %v", err))
+		return blocked(ctx, d, res, fmt.Sprintf("container start: %v", err))
 	}
 	res.ContainerID = cid
 	ctrName = cid
 
 	ip, err := containerIP(ctx, d, cid)
 	if err != nil {
-		return blocked(res, fmt.Sprintf("container ip: %v", err))
+		return blocked(ctx, d, res, fmt.Sprintf("container ip: %v", err))
 	}
 	base := fmt.Sprintf("http://%s:%d", ip, p.App.Port)
 
 	readyCtx, cancel := context.WithTimeout(ctx, p.App.ReadyTimeout)
 	defer cancel()
 	if err := waitHealth(readyCtx, base, p.App.HealthPath); err != nil {
-		return blocked(res, fmt.Sprintf("health: %v", err))
+		return blocked(ctx, d, res, fmt.Sprintf("health: %v", err))
 	}
 
-	// Replay: baseline then variants.
+	// Replay: baseline then variants. The baseline carries the first (benign)
+	// template value WITHOUT a payload id so the app's normal behaviour is
+	// observed — a bare entry request would 500 for query-parameter apps
+	// (missing required param) and poison the response diff.
 	client := noProxyClient(15 * time.Second)
-	respBase, err := replayRequest(client, base, p.Entry, nil, p.Token)
+	var baseline *verifier.Payload
+	if len(p.Payloads) > 0 {
+		baseline = &verifier.Payload{Value: p.Payloads[0].Value}
+	}
+	respBase, err := replayRequest(client, base, p.Entry, baseline, p.Token)
 	if err == nil {
 		res.Responses = append(res.Responses, *respBase)
 	} else {
-		res.Responses = append(res.Responses, verifier.ResponseRecord{Request: describeRequest(p.Entry, nil), Err: err.Error()})
+		res.Responses = append(res.Responses, verifier.ResponseRecord{Request: describeRequest(p.Entry, baseline), Err: err.Error()})
 	}
-	for i := range p.Payloads {
+	for i := 1; i < len(p.Payloads); i++ {
 		pl := &p.Payloads[i]
 		for r := 0; r < pl.RepeatCount; r++ {
 			rec, err := replayRequest(client, base, p.Entry, pl, p.Token)
@@ -170,9 +205,16 @@ func runVerification(ctx context.Context, d dockerRunner, cfg Config, p *verifie
 	return res
 }
 
-func blocked(res *verifier.RunResult, why string) *verifier.RunResult {
+func blocked(ctx context.Context, d dockerRunner, res *verifier.RunResult, why string) *verifier.RunResult {
 	res.Status = "blocked"
 	res.Error = why
+	// Attach whatever the container printed 鈥?blocked runs otherwise carry no
+	// diagnosis for why the app never came up (agent boot failure, JVM crash鈥?.
+	if res.ContainerID != "" {
+		if logs, err := containerLogTail(ctx, d, res.ContainerID, 8192); err == nil && logs != "" {
+			res.LogTail = logs
+		}
+	}
 	res.EndedAt = time.Now()
 	return res
 }

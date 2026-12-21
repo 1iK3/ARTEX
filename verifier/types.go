@@ -29,23 +29,23 @@ const ErrToken = "unauthorized"
 // Plan is a single verification run, produced by the ARTEX orchestrator and
 // executed by the daemon.
 type Plan struct {
-	ProtocolVersion int           `json:"protocol_version"`
-	RunID           string        `json:"run_id"`            // server-generated, echoed in evidence
-	FindingID       int64         `json:"finding_id"`        // provenance
-	TaskID          int64         `json:"task_id"`           // provenance
-	CWE             string        `json:"cwe"`               // e.g. "CWE-78"
-	Image           ImageRef      `json:"image"`             // must be allowlisted by digest
-	App             AppSpec       `json:"app"`               // how to run the target application
-	Entry           EntrySpec     `json:"entry"`             // how to build the replay requests
-	Payloads        []Payload     `json:"payloads"`          // variants, 1..8
-	Probe           ProbeSpec     `json:"probe"`             // agent injection
-	Egress          EgressSpec    `json:"egress"`            // outbound isolation
-	Budget          Budget        `json:"budget"`
+	ProtocolVersion int        `json:"protocol_version"`
+	RunID           string     `json:"run_id"`     // server-generated, echoed in evidence
+	FindingID       int64      `json:"finding_id"` // provenance
+	TaskID          int64      `json:"task_id"`    // provenance
+	CWE             string     `json:"cwe"`        // e.g. "CWE-78"
+	Image           ImageRef   `json:"image"`      // must be allowlisted by digest
+	App             AppSpec    `json:"app"`        // how to run the target application
+	Entry           EntrySpec  `json:"entry"`      // how to build the replay requests
+	Payloads        []Payload  `json:"payloads"`   // variants, 1..8
+	Probe           ProbeSpec  `json:"probe"`      // agent injection
+	Egress          EgressSpec `json:"egress"`     // outbound isolation
+	Budget          Budget     `json:"budget"`
 	// Token is the per-run marker embedded in payload values. The daemon
 	// marks ProbeTrace.HasToken when a recorded sink param contains it.
-	Token string `json:"token"`
-	Source          SourceRef     `json:"source"`            // where the target app code comes from
-	Notes           []string      `json:"notes,omitempty"`   // human-readable provenance
+	Token  string    `json:"token"`
+	Source SourceRef `json:"source"`          // where the target app code comes from
+	Notes  []string  `json:"notes,omitempty"` // human-readable provenance
 }
 
 // ImageRef pins an image by digest. The daemon refuses to pull: the image
@@ -95,11 +95,11 @@ type EntrySpec struct {
 
 // Payload is one injection variant.
 type Payload struct {
-	ID          string   `json:"id"`                    // e.g. "cwe78-shell-id"
-	Value       string   `json:"value"`                 // injected raw
-	Notes       []string `json:"notes,omitempty"`       // why this variant
-	Expect      string   `json:"expect"`                // optional hint: "sink","response-diff","egress","time"
-	TimeoutMS   int      `json:"timeout_ms,omitempty"`  // per-request timeout
+	ID          string   `json:"id"`                     // e.g. "cwe78-shell-id"
+	Value       string   `json:"value"`                  // injected raw
+	Notes       []string `json:"notes,omitempty"`        // why this variant
+	Expect      string   `json:"expect"`                 // optional hint: "sink","response-diff","egress","time"
+	TimeoutMS   int      `json:"timeout_ms,omitempty"`   // per-request timeout
 	RepeatCount int      `json:"repeat_count,omitempty"` // retries of the same variant (default 1)
 }
 
@@ -111,6 +111,10 @@ type ProbeSpec struct {
 	AgentPathOnHost string `json:"agent_path_on_host"`
 	// AgentPathInContainer is where the jar is mounted (default /opt/verifier-agent.jar).
 	AgentPathInContainer string `json:"agent_path_in_container,omitempty"`
+	// AgentBootPathOnHost is the bootstrap helper jar (verifier-boot.jar). The
+	// agent resolves it next to its own jar, so the daemon mounts it at
+	// <dir(AgentPathInContainer)>/verifier-boot.jar.
+	AgentBootPathOnHost string `json:"agent_boot_path_on_host,omitempty"`
 	// Opts are appended after the jar path, e.g. "token_header=X-Verifier-Token".
 	Opts string `json:"opts,omitempty"`
 }
@@ -128,48 +132,48 @@ type EgressSpec struct {
 
 // Budget bounds a single run.
 type Budget struct {
-	TimeoutNS    time.Duration `json:"timeout_ns"`    // hard run timeout
-	MemoryMB     int64         `json:"memory_mb"`     // container memory limit
-	CPUs         float64       `json:"cpus"`          // container CPU limit
-	MaxReplays   int           `json:"max_replays"`   // total request cap
-	MaxTraceKB   int64         `json:"max_trace_kb"`  // probe trace cap per run
+	TimeoutNS  time.Duration `json:"timeout_ns"`   // hard run timeout
+	MemoryMB   int64         `json:"memory_mb"`    // container memory limit
+	CPUs       float64       `json:"cpus"`         // container CPU limit
+	MaxReplays int           `json:"max_replays"`  // total request cap
+	MaxTraceKB int64         `json:"max_trace_kb"` // probe trace cap per run
 }
 
 // SourceRef records where the target app code came from (provenance).
 type SourceRef struct {
-	Kind       string `json:"kind"`       // "path" | "git" | "none"
-	LocalPath  string `json:"local_path,omitempty"`
-	RemoteURL  string `json:"remote_url,omitempty"`
-	CommitSHA  string `json:"commit_sha,omitempty"`
+	Kind      string `json:"kind"` // "path" | "git" | "none"
+	LocalPath string `json:"local_path,omitempty"`
+	RemoteURL string `json:"remote_url,omitempty"`
+	CommitSHA string `json:"commit_sha,omitempty"`
 }
 
 // ---------------------------------------------------------------- result ----
 
 // RunResult is the daemon's raw evidence payload returned to ARTEX.
 type RunResult struct {
-	RunID       string          `json:"run_id"`
-	Status      string          `json:"status"` // "completed" | "failed" | "blocked"
-	Error       string          `json:"error,omitempty"`
-	ContainerID string          `json:"container_id,omitempty"`
-	ImageDigest string          `json:"image_digest,omitempty"`
-	CommandHash string          `json:"command_hash,omitempty"` // sha256 of the executed plan
-	Traces      []ProbeTrace    `json:"traces,omitempty"`
+	RunID       string           `json:"run_id"`
+	Status      string           `json:"status"` // "completed" | "failed" | "blocked"
+	Error       string           `json:"error,omitempty"`
+	ContainerID string           `json:"container_id,omitempty"`
+	ImageDigest string           `json:"image_digest,omitempty"`
+	CommandHash string           `json:"command_hash,omitempty"` // sha256 of the executed plan
+	Traces      []ProbeTrace     `json:"traces,omitempty"`
 	Responses   []ResponseRecord `json:"responses,omitempty"`
-	Egress      []EgressRecord  `json:"egress,omitempty"`
-	LogTail     string          `json:"log_tail,omitempty"`   // app log tail (bounded)
-	StartedAt   time.Time       `json:"started_at"`
-	EndedAt     time.Time       `json:"ended_at"`
+	Egress      []EgressRecord   `json:"egress,omitempty"`
+	LogTail     string           `json:"log_tail,omitempty"` // app log tail (bounded)
+	StartedAt   time.Time        `json:"started_at"`
+	EndedAt     time.Time        `json:"ended_at"`
 }
 
 // ProbeTrace is one sink hit recorded by the agent.
 type ProbeTrace struct {
-	TS        int64    `json:"ts_ms"`
-	Thread    string   `json:"thread"`
-	Sink      string   `json:"sink"`   // e.g. "UNIXProcess.forkAndExec"
-	Params    []string `json:"params"` // raw sink params (bounded)
-	HasToken  bool     `json:"has_token"` // one of Params contains the run token
-	Stack     []string `json:"stack,omitempty"` // top frames (bounded)
-	Language  string   `json:"language"` // "java"
+	TS       int64    `json:"ts_ms"`
+	Thread   string   `json:"thread"`
+	Sink     string   `json:"sink"`            // e.g. "UNIXProcess.forkAndExec"
+	Params   []string `json:"params"`          // raw sink params (bounded)
+	HasToken bool     `json:"has_token"`       // one of Params contains the run token
+	Stack    []string `json:"stack,omitempty"` // top frames (bounded)
+	Language string   `json:"language"`        // "java"
 }
 
 // ResponseRecord captures one replay request/response pair.
@@ -186,19 +190,19 @@ type ResponseRecord struct {
 
 // EgressRecord is a denied/observed outbound attempt logged by the sink.
 type EgressRecord struct {
-	TS      int64  `json:"ts_ms"`
-	From    string `json:"from"`   // container IP:port
-	Target  string `json:"target"` // host:port attempted
-	Action  string `json:"action"` // "denied" | "allowed"
+	TS     int64  `json:"ts_ms"`
+	From   string `json:"from"`   // container IP:port
+	Target string `json:"target"` // host:port attempted
+	Action string `json:"action"` // "denied" | "allowed"
 }
 
 // ---------------------------------------------------------------- control api ----
 
 // HealthResponse of GET /v1/health.
 type HealthResponse struct {
-	ProtocolVersion int    `json:"protocol_version"`
-	DockerOK        bool   `json:"docker_ok"`
-	DockerVersion   string `json:"docker_version,omitempty"`
+	ProtocolVersion int      `json:"protocol_version"`
+	DockerOK        bool     `json:"docker_ok"`
+	DockerVersion   string   `json:"docker_version,omitempty"`
 	Allowlist       []string `json:"allowlist"` // image names allowed
-	Version         string `json:"version"`
+	Version         string   `json:"version"`
 }

@@ -68,16 +68,16 @@ var cweIDPattern = regexp.MustCompile(`^CWE-[0-9]+$`)
 // Config is the frozen, create-time configuration of a code-audit task. It is
 // stored verbatim in tasks.audit_config and consumed by the audit director.
 type Config struct {
-	SourceType    string            `json:"source_type"` // git|local|zip
-	RepoURL       string            `json:"repo_url,omitempty"`
-	Ref           string            `json:"ref,omitempty"`
-	LocalPath     string            `json:"local_path,omitempty"`
-	UploadID      string            `json:"upload_id,omitempty"`
-	Depth         string            `json:"depth"`     // quick|standard|deep
-	CWEScope      string            `json:"cwe_scope"` // core|full|explicit
-	CWEIDs        []string          `json:"cwe_ids,omitempty"`
-	Languages     []string          `json:"languages,omitempty"`
-	MaxRounds     int               `json:"max_rounds"`
+	SourceType    string               `json:"source_type"` // git|local|zip
+	RepoURL       string               `json:"repo_url,omitempty"`
+	Ref           string               `json:"ref,omitempty"`
+	LocalPath     string               `json:"local_path,omitempty"`
+	UploadID      string               `json:"upload_id,omitempty"`
+	Depth         string               `json:"depth"`     // quick|standard|deep
+	CWEScope      string               `json:"cwe_scope"` // core|full|explicit
+	CWEIDs        []string             `json:"cwe_ids,omitempty"`
+	Languages     []string             `json:"languages,omitempty"`
+	MaxRounds     int                  `json:"max_rounds"`
 	Engines       map[string]string    `json:"engines,omitempty"` // codegraph: required|auto|off; codeql,joern: auto|off
 	Budgets       map[string]any       `json:"budgets,omitempty"`
 	Worker        *WorkerConfig        `json:"worker,omitempty"`
@@ -91,10 +91,10 @@ type Config struct {
 // availability is checked per run at enqueue time, so a task can be created
 // even while the verifier host is offline.
 type DynamicVerifyConfig struct {
-	Enabled   bool                  `json:"enabled,omitempty"`
-	Languages []string              `json:"languages,omitempty"` // eligible languages ("" = any)
-	MaxFindings int                 `json:"max_findings,omitempty"`
-	Budget    *DynamicVerifyBudget  `json:"budget,omitempty"`
+	Enabled     bool                 `json:"enabled,omitempty"`
+	Languages   []string             `json:"languages,omitempty"` // eligible languages ("" = any)
+	MaxFindings int                  `json:"max_findings,omitempty"`
+	Budget      *DynamicVerifyBudget `json:"budget,omitempty"`
 	// Image is the allowlisted container image name on the daemon host.
 	Image string `json:"image,omitempty"`
 	// App carries the runnable artifact on the daemon host (M0: prebuilt jar).
@@ -114,6 +114,10 @@ type DynamicVerifyApp struct {
 	Jar      string `json:"jar,omitempty"`       // host path of the app jar (daemon host)
 	Port     int    `json:"port,omitempty"`      // app listen port inside the container
 	AgentJar string `json:"agent_jar,omitempty"` // host path of verifier-agent.jar (daemon host)
+	// AgentBootJar is the bootstrap helper jar (verifier-boot.jar) on the
+	// daemon host; default: sibling of AgentJar. The agent resolves it next
+	// to its own jar inside the container, so both must be deployed together.
+	AgentBootJar string `json:"agent_boot_jar,omitempty"`
 }
 
 const (
@@ -123,6 +127,8 @@ const (
 	DefaultDynamicVerifyAppPort     = 8788
 	DefaultDynamicVerifyImage       = "artex-kali-audit:feat-code-audit-p0"
 	DefaultDynamicVerifyAgentJar    = "/opt/verifier/verifier-agent.jar"
+	// DefaultDynamicVerifyAgentBootJar is the default sibling boot jar.
+	DefaultDynamicVerifyAgentBootJar = "/opt/verifier/verifier-boot.jar"
 )
 
 // WorkerConfig selects and parameterizes the task's worker runtime. External
@@ -271,11 +277,16 @@ func NormalizeDynamicVerifyConfig(cfg *DynamicVerifyConfig) *DynamicVerifyConfig
 		app := *out.App
 		app.Jar = strings.TrimSpace(app.Jar)
 		app.AgentJar = strings.TrimSpace(app.AgentJar)
+		app.AgentBootJar = strings.TrimSpace(app.AgentBootJar)
 		if app.Port == 0 {
 			app.Port = DefaultDynamicVerifyAppPort
 		}
 		if app.AgentJar == "" {
 			app.AgentJar = DefaultDynamicVerifyAgentJar
+		}
+		if app.AgentBootJar == "" {
+			// The agent locates its bootstrap helper next to its own jar.
+			app.AgentBootJar = filepath.Join(filepath.Dir(app.AgentJar), "verifier-boot.jar")
 		}
 		out.App = &app
 	}

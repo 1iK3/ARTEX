@@ -16,8 +16,8 @@ type AllowlistEntry struct {
 type Config struct {
 	Version     int              `json:"version"` // config schema version, currently 1
 	Allowlist   []AllowlistEntry `json:"allowlist"`
-	OutDir      string           `json:"out_dir"`    // host dir for per-run evidence (traces/logs)
-	SinkPort    int              `json:"sink_port"`  // host egress-sink listener port (default 9394)
+	OutDir      string           `json:"out_dir"`      // host dir for per-run evidence (traces/logs)
+	SinkPort    int              `json:"sink_port"`    // host egress-sink listener port (default 9394)
 	RequireRoot bool             `json:"require_root"` // refuse to run without uid 0 (default true)
 }
 

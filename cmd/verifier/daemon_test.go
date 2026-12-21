@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -194,6 +195,98 @@ func TestEgressSinkRecordsAndDenies(t *testing.T) {
 	recs := s.records()
 	if len(recs) != 1 || recs[0].Action != "denied" || !strings.Contains(recs[0].Target, "/ssrf") {
 		t.Fatalf("egress record wrong: %+v", recs)
+	}
+}
+
+// TestContainerRunArgsEntrypoint verifies the image entrypoint is skipped when
+// the spec pins one, and that the plan command is shifted accordingly.
+func TestContainerRunArgsEntrypoint(t *testing.T) {
+	spec := &containerSpec{
+		Name: "ctr-1", Network: "net-1", Image: "img:tag",
+		EntryPoint: "java",
+		Command:    []string{"-jar", "/app/testapp.jar", "8788"},
+		Env:        map[string]string{"JAVA_TOOL_OPTIONS": "-javaagent:/opt/agent.jar"},
+		MountsRO:   []string{"/host/app.jar:/app/testapp.jar:ro"},
+		MountsRW:   []string{"/host/out:/verifier-out:rw"},
+		MemoryMB:   1024, CPUs: 1, User: "65534:65534",
+	}
+	args := containerRunArgs(spec)
+	if !slices.Contains(args, "--entrypoint") {
+		t.Fatalf("args lack --entrypoint: %v", args)
+	}
+	ep := args[slices.Index(args, "--entrypoint")+1]
+	if ep != "java" {
+		t.Fatalf("entrypoint = %q, want java", ep)
+	}
+	if args[len(args)-4] != "img:tag" ||
+		args[len(args)-3] != "-jar" || args[len(args)-2] != "/app/testapp.jar" || args[len(args)-1] != "8788" {
+		t.Fatalf("image/command tail = %v", args[len(args)-4:])
+	}
+	if slices.Contains(args, "java") && slices.Index(args, "java") != slices.Index(args, "--entrypoint")+1 {
+		t.Fatalf("bare java leaked into command: %v", args)
+	}
+
+	// No entrypoint: image default + full command.
+	plain := containerRunArgs(&containerSpec{
+		Name: "ctr-2", Network: "net-2", Image: "img:tag",
+		Command: []string{"java", "-jar", "/app/app.jar"},
+		Env:     map[string]string{}, MemoryMB: 512, CPUs: 0.5, User: "1000",
+	})
+	if slices.Contains(plain, "--entrypoint") {
+		t.Fatalf("plain run must not pass --entrypoint: %v", plain)
+	}
+	if plain[len(plain)-3] != "java" || plain[len(plain)-2] != "-jar" {
+		t.Fatalf("plain command tail = %v", plain[len(plain)-3:])
+	}
+}
+
+// TestProbeMountsBootJar verifies the bootstrap helper jar is mounted next to
+// the agent jar inside the container (the agent resolves verifier-boot.jar as
+// a sibling; without it instrumented java.base calls fail at runtime).
+func TestProbeMountsBootJar(t *testing.T) {
+	mounts := probeMounts(verifier.ProbeSpec{
+		AgentPathOnHost:      "/tmp/verifier-agent.jar",
+		AgentPathInContainer: "/opt/verifier-agent.jar",
+		AgentBootPathOnHost:  "/tmp/verifier-boot.jar",
+	})
+	if len(mounts) != 2 {
+		t.Fatalf("mounts = %v, want 2", mounts)
+	}
+	if mounts[0] != "/tmp/verifier-agent.jar:/opt/verifier-agent.jar:ro" {
+		t.Fatalf("agent mount = %q", mounts[0])
+	}
+	if mounts[1] != "/tmp/verifier-boot.jar:/opt/verifier-boot.jar:ro" {
+		t.Fatalf("boot mount = %q", mounts[1])
+	}
+	// No boot jar configured: only the agent mount.
+	only := probeMounts(verifier.ProbeSpec{AgentPathOnHost: "/a.jar", AgentPathInContainer: "/opt/a.jar"})
+	if len(only) != 1 {
+		t.Fatalf("mounts without boot jar = %v", only)
+	}
+}
+
+// TestAppFileMountsDirection guards the container->host direction of
+// AppSpec.Files: docker binds host:container, so the host path must come
+// first (regression: reversed mounts made the app jar vanish in the E2E).
+func TestAppFileMountsDirection(t *testing.T) {
+	files := map[string]string{
+		"/app/testapp.jar": "/host/app.jar",
+		"/app/upload":      "/srv/uploads",
+	}
+	mounts := appFileMounts(files)
+	if len(mounts) != 2 {
+		t.Fatalf("mounts = %v, want 2", mounts)
+	}
+	for _, m := range mounts {
+		// host:container:ro
+		parts := strings.Split(m, ":")
+		if len(parts) != 3 || parts[2] != "ro" {
+			t.Fatalf("malformed mount %q", m)
+		}
+		host, ctr := parts[0], parts[1]
+		if files[ctr] != host {
+			t.Fatalf("mount %q: container %q must map to host %q, got %q", m, ctr, files[ctr], host)
+		}
 	}
 }
 

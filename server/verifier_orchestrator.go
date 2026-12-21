@@ -45,6 +45,7 @@ const (
 	verifierAppHealthPath     = "/health"
 	verifierAppReadyTimeout   = 60 * time.Second
 	verifierEvidenceMaxReason = 4000
+	verifierReportRefreshTimeout = 30 * time.Second
 )
 
 var (
@@ -165,6 +166,7 @@ func buildVerificationPlan(taskID int64, finding *db.DBFinding, auditConfig json
 		Probe: verifier.ProbeSpec{
 			AgentPathOnHost:      dv.App.AgentJar,
 			AgentPathInContainer: "/opt/verifier-agent.jar",
+			AgentBootPathOnHost:  dv.App.AgentBootJar,
 		},
 		Egress: verifier.EgressSpec{Mode: "none", SinkPort: verifierEgressSinkPort},
 		Budget: *budget,
@@ -351,6 +353,79 @@ func (s *Server) runVerification(v *db.DynamicValidation, plan *verifier.Plan) {
 			s.logf("dynamic-verify: apply not_reproduced verdict failed: %v", err)
 		}
 	}
+
+	// The stored report was generated when the task completed; refresh it so
+	// the dynamic_verification chapter reflects this run (M0: report stays a
+	// deterministic build of the persisted state, refreshed on demand).
+	s.refreshAuditReportAfterDynamicVerify(plan.TaskID)
+}
+
+// refreshAuditReportAfterDynamicVerify rebuilds the persisted audit report of a
+// completed task so post-completion dynamic verification records appear in the
+// report's dynamic_verification chapter. It is best-effort: any missing piece
+// (session, phases, coverage, gates) leaves the stored report untouched.
+func (s *Server) refreshAuditReportAfterDynamicVerify(taskID int64) {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, verifierReportRefreshTimeout)
+	defer cancel()
+
+	t, ok := s.m.Task(strconv.FormatInt(taskID, 10))
+	if !ok || t == nil {
+		s.logf("dynamic-verify: refresh report: task %d not found", taskID)
+		return
+	}
+	session, err := s.auditSessionForTask(t)
+	if err != nil || session == nil || !auditReportReady(session) {
+		return
+	}
+	phases, err := s.m.pg.ListAuditPhases(session.ID, session.Round)
+	if err != nil {
+		s.logf("dynamic-verify: refresh report: phases: %v", err)
+		return
+	}
+	rows, err := s.m.pg.ListAuditCoverage(session.ID, session.Round)
+	if err != nil {
+		s.logf("dynamic-verify: refresh report: coverage: %v", err)
+		return
+	}
+	gates, err := auditGatesFromSession(session)
+	if err != nil || len(gates) == 0 {
+		s.logf("dynamic-verify: refresh report: gates: %v", err)
+		return
+	}
+	redact := make([]string, 0, 2)
+	redact = addAuditRedactPath(redact, session.SnapshotPath)
+	redact = addAuditRedactPath(redact, s.m.dir)
+	safeGates := sanitizeAuditGates(gates, redact)
+
+	md, js, err := s.buildAuditReport(ctx, t, session, phases, rows, safeGates, session.Status, time.Now().UTC())
+	if err != nil {
+		s.logf("dynamic-verify: refresh report: build: %v", err)
+		return
+	}
+	if _, err := s.m.pg.UpdateAuditSession(session.TaskID, db.AuditSessionUpdate{
+		ReportJSON: js, SetReportJSON: true,
+		ReportMD: &md,
+	}); err != nil {
+		s.logf("dynamic-verify: refresh report: persist: %v", err)
+	}
+}
+
+// auditGatesFromSession decodes the persisted gate snapshot (written by
+// persistAuditCompletion) back to the map buildAuditReport expects.
+func auditGatesFromSession(session *db.AuditSession) (map[string]audit.GateResult, error) {
+	if len(session.GateResults) == 0 || strings.TrimSpace(string(session.GateResults)) == "null" {
+		return nil, nil
+	}
+	var object struct {
+		Gates map[string]audit.GateResult `json:"gates"`
+	}
+	if err := json.Unmarshal(session.GateResults, &object); err != nil {
+		return nil, err
+	}
+	return object.Gates, nil
 }
 
 // enqueueVerification persists the validation row and starts the serial run.

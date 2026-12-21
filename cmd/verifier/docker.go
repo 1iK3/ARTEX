@@ -64,6 +64,14 @@ func networkRemove(ctx context.Context, d dockerRunner, name string) error {
 }
 
 func containerCreateStart(ctx context.Context, d dockerRunner, spec *containerSpec) (string, error) {
+	return d.run(ctx, containerRunArgs(spec)...)
+}
+
+// containerRunArgs builds the docker run argv for a sandboxed app container.
+// When spec.EntryPoint is set the image entrypoint is skipped entirely: the
+// app runs as a plain process (the kali runtime image's start script must not
+// run inside the verification sandbox).
+func containerRunArgs(spec *containerSpec) []string {
 	args := []string{"run", "-d", "--name", spec.Name, "--network", spec.Network,
 		"--pull=never",
 		"--memory", fmt.Sprintf("%dm", spec.MemoryMB),
@@ -73,6 +81,9 @@ func containerCreateStart(ctx context.Context, d dockerRunner, spec *containerSp
 		"--cap-drop=ALL",
 		"--user", spec.User,
 		"--security-opt", "no-new-privileges",
+	}
+	if spec.EntryPoint != "" {
+		args = append(args, "--entrypoint", spec.EntryPoint)
 	}
 	for _, v := range spec.MountsRO {
 		args = append(args, "-v", v)
@@ -85,7 +96,7 @@ func containerCreateStart(ctx context.Context, d dockerRunner, spec *containerSp
 	}
 	args = append(args, spec.Image)
 	args = append(args, spec.Command...)
-	return d.run(ctx, args...)
+	return args
 }
 
 func containerIP(ctx context.Context, d dockerRunner, id string) (string, error) {

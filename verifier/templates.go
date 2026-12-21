@@ -87,6 +87,9 @@ func PayloadsForFinding(cwe, token string) []Payload {
 	out := make([]Payload, 0, len(tpl))
 	for _, p := range tpl {
 		p.Value = strings.ReplaceAll(p.Value, tokenMarker, token)
+		if p.RepeatCount <= 0 {
+			p.RepeatCount = 1
+		}
 		out = append(out, p)
 	}
 	return out

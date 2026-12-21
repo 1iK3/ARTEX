@@ -87,15 +87,15 @@ func validatePlan(p *verifier.Plan, allow map[string]AllowlistEntry) error {
 	if p.Token == "" || len(p.Token) > 64 {
 		return fmt.Errorf("token required (<=64 chars)")
 	}
-	for _, pl := range p.Payloads {
-		if pl.ID == "" {
+	for i := range p.Payloads {
+		if p.Payloads[i].ID == "" {
 			return fmt.Errorf("payload id required")
 		}
-		if pl.Value == "" {
-			return fmt.Errorf("payload %q value required", pl.ID)
+		if p.Payloads[i].Value == "" {
+			return fmt.Errorf("payload %q value required", p.Payloads[i].ID)
 		}
-		if pl.RepeatCount <= 0 {
-			pl.RepeatCount = 1
+		if p.Payloads[i].RepeatCount <= 0 {
+			p.Payloads[i].RepeatCount = 1
 		}
 	}
 	// Reject control characters that would corrupt JSON evidence downstream.

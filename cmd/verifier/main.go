@@ -44,10 +44,10 @@ type server struct {
 
 func main() {
 	var (
-		addr   = flag.String("addr", "127.0.0.1:9393", "control API listen address (loopback only)")
-		cfgP   = flag.String("config", "", "daemon config JSON path")
-		token  = flag.String("token", "", "shared control token (env ARTEX_VERIFIER_TOKEN overrides)")
-		ver    = flag.Bool("version", false, "print version and exit")
+		addr     = flag.String("addr", "127.0.0.1:9393", "control API listen address (loopback only)")
+		cfgP     = flag.String("config", "", "daemon config JSON path")
+		token    = flag.String("token", "", "shared control token (env ARTEX_VERIFIER_TOKEN overrides)")
+		ver      = flag.Bool("version", false, "print version and exit")
 		selftest = flag.Bool("self-check", false, "check docker + config and exit")
 	)
 	flag.Parse()
