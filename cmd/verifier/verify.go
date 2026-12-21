@@ -1,0 +1,374 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/Autumn-27/artex/verifier"
+)
+
+// containerSpec is the docker run surface (argv-only).
+type containerSpec struct {
+	Name      string
+	Network   string
+	Image     string
+	Command   []string
+	Env       map[string]string
+	MountsRO  []string // host:container:ro
+	MountsRW  []string // host:container:rw
+	MemoryMB  int64
+	CPUs      float64
+	User      string
+}
+
+// runVerification executes one plan end to end and returns raw evidence. It
+// never returns an error for a *completed* run — infra failures surface as
+// Status=blocked so ARTEX can explain them without touching the finding.
+func runVerification(ctx context.Context, d dockerRunner, cfg Config, p *verifier.Plan) *verifier.RunResult {
+	res := &verifier.RunResult{
+		RunID:       p.RunID,
+		Status:      "completed",
+		CommandHash: planCommandHash(p),
+		StartedAt:   time.Now(),
+		ImageDigest: p.Image.Digest,
+	}
+	shortID := shortRunID(p.RunID)
+	outDir := filepath.Join(cfg.OutDir, "run-"+shortID)
+	netName := "verifier-" + shortID
+	ctrName := "verifier-" + shortID
+	tracePath := filepath.Join(outDir, "traces.jsonl")
+
+	cleanup := func() {
+		_ = containerRemoveForce(context.Background(), d, ctrName)
+		_ = networkRemove(context.Background(), d, netName)
+	}
+	defer cleanup()
+
+	// Evidence sink (egress observability). Deny-all listener on the host.
+	var sink *egressSink
+	if p.Egress.Mode == "none" {
+		sink = newEgressSink(p.Egress.SinkPort)
+		if err := sink.start(); err != nil {
+			return blocked(res, fmt.Sprintf("egress sink: %v", err))
+		}
+		defer sink.close()
+	}
+
+	if err := os.MkdirAll(outDir, 0o777); err != nil {
+		return blocked(res, fmt.Sprintf("out dir: %v", err))
+	}
+	_ = os.Chmod(outDir, 0o777) // nonroot container user must write traces
+
+	netID, err := networkCreate(ctx, d, netName)
+	if err != nil {
+		return blocked(res, fmt.Sprintf("network create: %v", err))
+	}
+
+	gateway, err := bridgeGatewayIP(ctx, d, netID)
+	if err != nil {
+		return blocked(res, fmt.Sprintf("network gateway: %v", err))
+	}
+	iso := &isolation{bridgeIface: hostBridgeIface(netID), gatewayIP: gateway, sinkPort: p.Egress.SinkPort}
+	if err := iso.setup(ctx); err != nil {
+		return blocked(res, fmt.Sprintf("isolation: %v", err))
+	}
+	defer iso.teardown(context.Background())
+
+	// Probe + app mounts.
+	mountsRO := []string{
+		p.Probe.AgentPathOnHost + ":" + p.Probe.AgentPathInContainer + ":ro",
+	}
+	for host, ctr := range p.App.Files {
+		mountsRO = append(mountsRO, host+":"+ctr+":ro")
+	}
+	env := map[string]string{
+		"JAVA_TOOL_OPTIONS":    "-javaagent:" + p.Probe.AgentPathInContainer + "=" + p.Probe.Opts,
+		"VERIFIER_TRACE_FILE":  "/verifier-out/traces.jsonl",
+	}
+	for k, v := range p.App.Env {
+		env[k] = v
+	}
+	spec := &containerSpec{
+		Name:     ctrName,
+		Network:  netName,
+		Image:    p.Image.Name,
+		Command:  p.App.Command,
+		Env:      env,
+		MountsRO: mountsRO,
+		MountsRW: []string{outDir + ":/verifier-out:rw"},
+		MemoryMB: p.Budget.MemoryMB,
+		CPUs:     p.Budget.CPUs,
+		User:     "65534:65534", // nobody
+	}
+	cid, err := containerCreateStart(ctx, d, spec)
+	if err != nil {
+		return blocked(res, fmt.Sprintf("container start: %v", err))
+	}
+	res.ContainerID = cid
+	ctrName = cid
+
+	ip, err := containerIP(ctx, d, cid)
+	if err != nil {
+		return blocked(res, fmt.Sprintf("container ip: %v", err))
+	}
+	base := fmt.Sprintf("http://%s:%d", ip, p.App.Port)
+
+	readyCtx, cancel := context.WithTimeout(ctx, p.App.ReadyTimeout)
+	defer cancel()
+	if err := waitHealth(readyCtx, base, p.App.HealthPath); err != nil {
+		return blocked(res, fmt.Sprintf("health: %v", err))
+	}
+
+	// Replay: baseline then variants.
+	client := noProxyClient(15 * time.Second)
+	respBase, err := replayRequest(client, base, p.Entry, nil, p.Token)
+	if err == nil {
+		res.Responses = append(res.Responses, *respBase)
+	} else {
+		res.Responses = append(res.Responses, verifier.ResponseRecord{Request: describeRequest(p.Entry, nil), Err: err.Error()})
+	}
+	for i := range p.Payloads {
+		pl := &p.Payloads[i]
+		for r := 0; r < pl.RepeatCount; r++ {
+			rec, err := replayRequest(client, base, p.Entry, pl, p.Token)
+			if err == nil {
+				res.Responses = append(res.Responses, *rec)
+			} else {
+				res.Responses = append(res.Responses, verifier.ResponseRecord{PayloadID: pl.ID, Request: describeRequest(p.Entry, pl), Err: err.Error()})
+			}
+			if len(res.Responses) >= p.Budget.MaxReplays {
+				break
+			}
+		}
+	}
+
+	// Collect evidence (after the app has flushed traces).
+	time.Sleep(500 * time.Millisecond)
+	if tr, err := readTraceFile(tracePath, p.Budget.MaxTraceKB); err == nil {
+		res.Traces = tr
+	} else {
+		res.LogTail += fmt.Sprintf("\n[trace] %v", err)
+	}
+	markHasToken(res.Traces, p.Token)
+	if logs, err := containerLogTail(ctx, d, cid, 8192); err == nil {
+		res.LogTail = logs
+	}
+	if sink != nil {
+		res.Egress = sink.records()
+	}
+	res.EndedAt = time.Now()
+	return res
+}
+
+func blocked(res *verifier.RunResult, why string) *verifier.RunResult {
+	res.Status = "blocked"
+	res.Error = why
+	res.EndedAt = time.Now()
+	return res
+}
+
+// noProxyClient returns an HTTP client that ignores ambient proxy settings
+// (the daemon's replay must go straight to the container).
+func noProxyClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: &http.Transport{Proxy: nil},
+	}
+}
+
+// waitHealth polls the app until 2xx or timeout.
+func waitHealth(ctx context.Context, base, path string) error {
+	if path == "" {
+		path = "/"
+	}
+	client := noProxyClient(3 * time.Second)
+	for {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+path, nil)
+		if err != nil {
+			return err
+		}
+		resp, err := client.Do(req)
+		if err == nil {
+			io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			resp.Body.Close()
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				return nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("app not ready at %s%s: %w", base, path, ctx.Err())
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
+// replayRequest sends one request and captures the response record.
+func replayRequest(client *http.Client, base string, e verifier.EntrySpec, pl *verifier.Payload, token string) (*verifier.ResponseRecord, error) {
+	start := time.Now()
+	req, err := buildReplayRequest(base, e, pl, token)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return &verifier.ResponseRecord{
+			PayloadID: payloadID(pl), Request: describeRequest(e, pl),
+			LatencyMS: time.Since(start).Milliseconds(), Err: err.Error(),
+		}, nil
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	sum := sha256.Sum256(body)
+	rec := &verifier.ResponseRecord{
+		PayloadID:  payloadID(pl),
+		Request:    describeRequest(e, pl),
+		Status:     resp.StatusCode,
+		BodyHash:   "sha256:" + hex.EncodeToString(sum[:]),
+		BodyLen:    len(body),
+		BodyPrefix: string(body[:min(len(body), 512)]),
+		LatencyMS:  time.Since(start).Milliseconds(),
+	}
+	return rec, nil
+}
+
+func payloadID(pl *verifier.Payload) string {
+	if pl == nil {
+		return ""
+	}
+	return pl.ID
+}
+
+// buildReplayRequest assembles the request; pl == nil means baseline (no
+// injection).
+func buildReplayRequest(base string, e verifier.EntrySpec, pl *verifier.Payload, token string) (*http.Request, error) {
+	method := strings.ToUpper(e.Method)
+	if method == "" {
+		method = http.MethodGet
+	}
+	target := base + e.Path
+	var body io.Reader
+	if pl != nil {
+		switch {
+		case e.TaintPosition == "query" || e.TaintPosition == "":
+			qp := e.QueryParam
+			if qp == "" {
+				qp = "q"
+			}
+			target = appendQuery(target, qp, pl.Value)
+		case e.TaintPosition == "body":
+			body = strings.NewReader(strings.ReplaceAll(e.BodyTemplate, "$PAYLOAD", pl.Value))
+		case strings.HasPrefix(e.TaintPosition, "header:"):
+			// header injection handled below
+		}
+	} else if e.BodyTemplate != "" {
+		body = strings.NewReader(e.BodyTemplate)
+	}
+	req, err := http.NewRequest(method, target, body)
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range e.Headers {
+		req.Header.Set(k, v)
+	}
+	if pl != nil {
+		if strings.HasPrefix(e.TaintPosition, "header:") {
+			req.Header.Set(strings.TrimPrefix(e.TaintPosition, "header:"), pl.Value)
+		}
+		if e.TaintHeader != "" {
+			req.Header.Set(e.TaintHeader, token)
+		}
+	}
+	return req, nil
+}
+
+func appendQuery(target, key, value string) string {
+	sep := "?"
+	if strings.Contains(target, "?") {
+		sep = "&"
+	}
+	return target + sep + url.QueryEscape(key) + "=" + url.QueryEscape(value)
+}
+
+func describeRequest(e verifier.EntrySpec, pl *verifier.Payload) string {
+	method := strings.ToUpper(e.Method)
+	if method == "" {
+		method = "GET"
+	}
+	s := method + " " + e.Path
+	if pl != nil {
+		switch {
+		case e.TaintPosition == "query" || e.TaintPosition == "":
+			s += "?" + url.QueryEscape(e.QueryParam) + "=<payload>"
+		case e.TaintPosition == "body":
+			s += " body=<payload>"
+		case strings.HasPrefix(e.TaintPosition, "header:"):
+			s += " " + strings.TrimPrefix(e.TaintPosition, "header:") + ": <payload>"
+		}
+	}
+	return s
+}
+
+// readTraceFile parses the agent's JSONL trace output, bounded.
+func readTraceFile(path string, maxKB int64) ([]verifier.ProbeTrace, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	limit := int64(1 << 20)
+	if maxKB > 0 {
+		limit = maxKB * 1024
+	}
+	rd := io.LimitReader(f, limit)
+	var traces []verifier.ProbeTrace
+	dec := json.NewDecoder(rd)
+	for {
+		var t verifier.ProbeTrace
+		if err := dec.Decode(&t); err != nil {
+			if err == io.EOF {
+				break
+			}
+			return traces, nil // tolerate partial lines
+		}
+		traces = append(traces, t)
+	}
+	return traces, nil
+}
+
+// markHasToken flags traces whose sink params contain the run token.
+func markHasToken(traces []verifier.ProbeTrace, token string) {
+	if token == "" {
+		return
+	}
+	for i := range traces {
+		for _, p := range traces[i].Params {
+			if strings.Contains(p, token) {
+				traces[i].HasToken = true
+				break
+			}
+		}
+	}
+}
+
+func shortRunID(runID string) string {
+	sum := sha256.Sum256([]byte(runID))
+	return hex.EncodeToString(sum[:6])
+}
+
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}

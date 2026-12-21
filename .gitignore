@@ -72,3 +72,10 @@ Thumbs.db
 /.tmp-*
 /skills/
 
+
+# IAST verifier agent build artifacts
+/verifier/agent/lib/
+/verifier/agent/build/
+/verifier/agent/out/
+/verifier/agent/trace-smoke.jsonl
+/verifier/agent/agent-debug.txt

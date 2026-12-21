@@ -1,0 +1,274 @@
+package com.artex.verifier.agent;
+
+import java.io.File;
+import java.lang.instrument.ClassFileTransformer;
+import java.lang.instrument.Instrumentation;
+import java.security.ProtectionDomain;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.jar.JarFile;
+
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ClassVisitor;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.MethodVisitor;
+import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.Type;
+
+/**
+ * ARTEX IAST dynamic probe (M0).
+ *
+ * <p>A {@code -javaagent} that instruments JDK sink classes so that every
+ * reach of a dangerous operation (process spawn, file open, URL fetch,
+ * JNDI lookup, XML decode) is recorded to the file named by the
+ * {@code VERIFIER_TRACE_FILE} environment variable.
+ *
+ * <p>Instrumented sinks (Java-visible entry points):
+ * <ul>
+ *   <li>java.lang.Runtime.exec* — command execution (CWE-78)</li>
+ *   <li>java.lang.ProcessBuilder.start — command execution (CWE-78)</li>
+ *   <li>java.io.FileInputStream / FileOutputStream / FileReader / FileWriter ctors — file access (CWE-22)</li>
+ *   <li>java.net.URL.openConnection — SSRF (CWE-918)</li>
+ *   <li>javax.naming.InitialContext.lookup — JNDI (CWE-502)</li>
+ *   <li>java.beans.XMLDecoder ctor — unsafe deserialization (CWE-502)</li>
+ * </ul>
+ *
+ * <p>Native sinks (e.g. {@code UNIXProcess.forkAndExec}) cannot be instrumented
+ * at bytecode level; the Java-visible callers above are the recorded evidence.
+ */
+public final class Agent implements ClassFileTransformer {
+
+    private static final String RECORD_OWNER = "com/artex/verifier/agent/VerifierProbe";
+    private static final String RECORD_DESC =
+            "(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V";
+
+    /** class(/) -> (methodName -> sink label) */
+    private static final Map<String, Map<String, String>> SINKS = new HashMap<String, Map<String, String>>();
+
+    static {
+        addSink("java/lang/Runtime", "exec", "Runtime.exec");
+        addSink("java/lang/ProcessBuilder", "start", "ProcessBuilder.start");
+        addSink("java/io/FileInputStream", "<init>", "FileInputStream.open");
+        addSink("java/io/FileOutputStream", "<init>", "FileOutputStream.open");
+        addSink("java/io/FileReader", "<init>", "FileReader.open");
+        addSink("java/io/FileWriter", "<init>", "FileWriter.open");
+        addSink("java/net/URL", "openConnection", "URL.openConnection");
+        addSink("javax/naming/InitialContext", "lookup", "InitialContext.lookup");
+        addSink("java/beans/XMLDecoder", "<init>", "XMLDecoder.open");
+    }
+
+    private static void addSink(String cls, String method, String label) {
+        Map<String, String> m = SINKS.get(cls);
+        if (m == null) {
+            m = new HashMap<String, String>();
+            SINKS.put(cls, m);
+        }
+        m.put(method, label);
+    }
+
+    public static void premain(String agentArgs, Instrumentation inst) {
+        StringBuilder dbg = new StringBuilder();
+        dbg.append("premain agentArgs=").append(agentArgs).append('\n');
+        dbg.append("traceFile env=").append(System.getenv("VERIFIER_TRACE_FILE")).append('\n');
+        try {
+            java.net.URL jar = Agent.class.getProtectionDomain().getCodeSource().getLocation();
+            dbg.append("codeSource=").append(jar).append('\n');
+            if (jar != null && "file".equals(jar.getProtocol())) {
+                // Append a MINIMAL jar containing only VerifierProbe to the
+                // bootstrap search path: instrumented java.base classes must
+                // resolve VerifierProbe via the bootstrap loader. ASM must NOT
+                // be visible to the bootstrap loader (dual-loading breaks it).
+                File agentJar = new File(jar.toURI());
+                File bootJar = new File(agentJar.getParentFile(), "verifier-boot.jar");
+                if (bootJar.isFile()) {
+                    inst.appendToBootstrapClassLoaderSearch(new JarFile(bootJar));
+                    dbg.append("bootstrap append OK ").append(bootJar).append('\n');
+                } else {
+                    dbg.append("bootstrap jar MISSING: ").append(bootJar).append('\n');
+                }
+            }
+        } catch (Throwable tBoot) {
+            dbg.append("bootstrap append FAIL: ").append(tBoot).append('\n');
+            // instrumented java.base classes resolve VerifierProbe via the
+            // system loader in that case; retransform below may still work.
+        }
+        Agent t = new Agent();
+        inst.addTransformer(t, true);
+        // java.lang.Runtime may already be loaded before premain: retransform it.
+        try {
+            int n = 0;
+            for (Class<?> c : inst.getAllLoadedClasses()) {
+                if (c.getName() == null) {
+                    continue;
+                }
+                String n0 = c.getName().replace('.', '/');
+                if (SINKS.containsKey(n0)) {
+                    dbg.append("loaded sink class: ").append(n0)
+                            .append(" modifiable=").append(inst.isModifiableClass(c)).append('\n');
+                    if (inst.isModifiableClass(c)) {
+                        inst.retransformClasses(c);
+                        n++;
+                    }
+                }
+            }
+            dbg.append("retransformed=").append(n).append('\n');
+        } catch (Throwable tRet) {
+            dbg.append("retransform FAIL: ").append(tRet).append('\n');
+        }
+        if ("1".equals(System.getenv("VERIFIER_DEBUG"))) {
+            try {
+                java.nio.file.Files.write(java.nio.file.Paths.get("agent-debug.txt"),
+                        dbg.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    public byte[] transform(ClassLoader loader, String className, Class<?> classBeingRedefined,
+                            ProtectionDomain protectionDomain, byte[] classfileBuffer) {
+        if (className == null) {
+            return null;
+        }
+        Map<String, String> methodSinks = SINKS.get(className);
+        if (methodSinks == null) {
+            return null;
+        }
+        try {
+            ClassReader reader = new ClassReader(classfileBuffer);
+            ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_FRAMES | ClassWriter.COMPUTE_MAXS);
+            reader.accept(new SinkClassVisitor(writer, methodSinks), ClassReader.SKIP_FRAMES);
+            byte[] bytes = writer.toByteArray();
+            dbg("transform ok " + className + " bytes=" + bytes.length);
+            return bytes;
+        } catch (Throwable t) {
+            dbg("transform FAIL " + className + " : " + t);
+            return null; // never break the JVM
+        }
+    }
+
+    private static void dbg(String msg) {
+        if (!"1".equals(System.getenv("VERIFIER_DEBUG"))) {
+            return;
+        }
+        try {
+            java.nio.file.Files.write(java.nio.file.Paths.get("agent-debug.txt"),
+                    (msg + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                    java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private Agent() {
+    }
+
+    /** Rewrites the sink methods of one class. */
+    private static final class SinkClassVisitor extends ClassVisitor {
+        private final Map<String, String> methodSinks;
+
+        SinkClassVisitor(ClassVisitor cv, Map<String, String> methodSinks) {
+            super(Opcodes.ASM9, cv);
+            this.methodSinks = methodSinks;
+        }
+
+        @Override
+        public MethodVisitor visitMethod(int access, String name, String desc,
+                                         String signature, String[] exceptions) {
+            MethodVisitor mv = super.visitMethod(access, name, desc, signature, exceptions);
+            String label = methodSinks.get(name);
+            if (label == null) {
+                return mv;
+            }
+            return new SinkMethodVisitor(mv, access, desc, label);
+        }
+    }
+
+    /** Emits {@code VerifierProbe.record(...)} at method entry. */
+    private static final class SinkMethodVisitor extends MethodVisitor {
+        private final int access;
+        private final Type[] argTypes;
+        private final String label;
+
+        SinkMethodVisitor(MethodVisitor mv, int access, String desc, String label) {
+            super(Opcodes.ASM9, mv);
+            this.access = access;
+            this.argTypes = Type.getArgumentTypes(desc);
+            this.label = label;
+        }
+
+        @Override
+        public void visitCode() {
+            super.visitCode();
+            mv.visitLdcInsn(label);
+            boolean isStatic = (access & Opcodes.ACC_STATIC) != 0;
+            // slots: instance methods start with `this` at slot 0
+            int slot = isStatic ? 0 : 1;
+            int argIdx = 0;
+            if (!isStatic) {
+                pushArg(Type.getObjectType("java/lang/Object"), 0, true);
+                argIdx = 1;
+            }
+            for (int i = 0; i < argTypes.length && argIdx < 4; i++, argIdx++) {
+                Type t = argTypes[i];
+                pushArg(t, slot, false);
+                slot += t.getSize();
+            }
+            for (; argIdx < 4; argIdx++) {
+                mv.visitInsn(Opcodes.ACONST_NULL);
+            }
+            mv.visitMethodInsn(Opcodes.INVOKESTATIC, RECORD_OWNER, "record", RECORD_DESC, false);
+        }
+
+        /** Loads argument at slot and boxes it into an Object on the stack. */
+        private void pushArg(Type t, int slot, boolean isThis) {
+            switch (t.getSort()) {
+                case Type.BOOLEAN:
+                    mv.visitVarInsn(Opcodes.ILOAD, slot);
+                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Boolean", "valueOf",
+                            "(Z)Ljava/lang/Boolean;", false);
+                    return;
+                case Type.BYTE:
+                    mv.visitVarInsn(Opcodes.ILOAD, slot);
+                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Byte", "valueOf",
+                            "(B)Ljava/lang/Byte;", false);
+                    return;
+                case Type.CHAR:
+                    mv.visitVarInsn(Opcodes.ILOAD, slot);
+                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Character", "valueOf",
+                            "(C)Ljava/lang/Character;", false);
+                    return;
+                case Type.SHORT:
+                    mv.visitVarInsn(Opcodes.ILOAD, slot);
+                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Short", "valueOf",
+                            "(S)Ljava/lang/Short;", false);
+                    return;
+                case Type.INT:
+                    mv.visitVarInsn(Opcodes.ILOAD, slot);
+                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Integer", "valueOf",
+                            "(I)Ljava/lang/Integer;", false);
+                    return;
+                case Type.LONG:
+                    mv.visitVarInsn(Opcodes.LLOAD, slot);
+                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Long", "valueOf",
+                            "(J)Ljava/lang/Long;", false);
+                    return;
+                case Type.FLOAT:
+                    mv.visitVarInsn(Opcodes.FLOAD, slot);
+                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Float", "valueOf",
+                            "(F)Ljava/lang/Float;", false);
+                    return;
+                case Type.DOUBLE:
+                    mv.visitVarInsn(Opcodes.DLOAD, slot);
+                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Double", "valueOf",
+                            "(D)Ljava/lang/Double;", false);
+                    return;
+                default:
+                    mv.visitVarInsn(Opcodes.ALOAD, slot);
+            }
+        }
+
+        @Override
+        public void visitMaxs(int maxStack, int maxLocals) {
+            super.visitMaxs(maxStack + 24, maxLocals);
+        }
+    }
+}
