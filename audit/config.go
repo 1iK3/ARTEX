@@ -137,6 +137,11 @@ type DynamicVerifyEntryConfig struct {
 	TaintPosition string `json:"taint_position,omitempty"`
 	QueryParam    string `json:"query_param,omitempty"`
 	BodyTemplate  string `json:"body_template,omitempty"`
+	// ContentType is the request Content-Type header for body-carrying
+	// entries (e.g. "application/json" for @RequestBody bindings, or
+	// "multipart/form-data; boundary=..." for multipart writes). Empty keeps
+	// the daemon default (text/plain for string bodies).
+	ContentType string `json:"content_type,omitempty"`
 }
 
 // DynamicVerifyBudget bounds a single verification run.
@@ -387,6 +392,7 @@ func NormalizeDynamicVerifyConfig(cfg *DynamicVerifyConfig) *DynamicVerifyConfig
 			ee.TaintPosition = strings.TrimSpace(ee.TaintPosition)
 			ee.QueryParam = strings.TrimSpace(ee.QueryParam)
 			ee.BodyTemplate = strings.TrimSpace(ee.BodyTemplate)
+			ee.ContentType = strings.TrimSpace(ee.ContentType)
 			if ee.Path == "" {
 				continue // drop entries without a route
 			}

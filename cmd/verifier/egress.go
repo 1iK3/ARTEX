@@ -145,6 +145,33 @@ func iptables(ctx context.Context, args ...string) error {
 	return err
 }
 
+// ensureIsolationChains recreates docker's DOCKER-ISOLATION-STAGE-1/2 filter
+// chains when they are missing. Docker removes both chains when the last
+// custom bridge network is removed, and the next `docker network create`
+// then fails with "add inter-network communication rule: Chain
+// 'DOCKER-ISOLATION-STAGE-2' does not exist" (moby setup is skipped when
+// STAGE-1 exists and STAGE-2 is never re-created). The RETURN base rule
+// mirrors docker's own initial chain state; docker appends its rules on top.
+// Idempotent and cheap — call it before every network create.
+func ensureIsolationChains(ctx context.Context) error {
+	for _, name := range []string{"DOCKER-ISOLATION-STAGE-1", "DOCKER-ISOLATION-STAGE-2"} {
+		if err := iptablesChainEnsure(ctx, name); err != nil {
+			return fmt.Errorf("isolation chain %s: %w", name, err)
+		}
+	}
+	return nil
+}
+
+func iptablesChainEnsure(ctx context.Context, name string) error {
+	if err := iptables(ctx, "-n", "-L", name); err == nil {
+		return nil // chain exists
+	}
+	if err := iptables(ctx, "-N", name); err != nil {
+		return err
+	}
+	return iptables(ctx, "-A", name, "-j", "RETURN")
+}
+
 // execOutput runs an argv command (no shell) and returns trimmed stdout.
 func execOutput(ctx context.Context, name string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, name, args...)

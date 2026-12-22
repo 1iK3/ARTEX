@@ -32,6 +32,20 @@ func TaintToken() string {
 	return "vt" + hex.EncodeToString(b[:])
 }
 
+// MultipartBoundary is the fixed boundary shared by the CWE-434 entry content
+// type (server side: "multipart/form-data; boundary=ArtexBoundary") and the
+// payload bodies produced here.
+const MultipartBoundary = "ArtexBoundary"
+
+// multipartBody assembles one multipart/form-data file upload body (a single
+// "file" part, matching the java-sec-code FileUpload @RequestParam binding).
+func multipartBody(filename, content string) string {
+	return "--" + MultipartBoundary + "\r\n" +
+		"Content-Disposition: form-data; name=\"file\"; filename=\"" + filename + "\"\r\n" +
+		"Content-Type: text/plain\r\n\r\n" +
+		content + "\r\n--" + MultipartBoundary + "--\r\n"
+}
+
 // PayloadTemplates returns the raw variant templates for cwe (with
 // {{TOKEN}} markers, not yet substituted).
 func PayloadTemplates(cwe string) []Payload {
@@ -88,7 +102,16 @@ func PayloadTemplates(cwe string) []Payload {
 		}
 	case "CWE-502":
 		return []Payload{
-			{ID: "cwe502-gadget", Value: "rO0ABXVyABNbTGphdmEubGFuZy5PYmplY3Q7kM5YnxBzKWwCAAB4cAAAAAFxAH4AAg==", Notes: []string{"empty Object[] gadget header — deserializer sink records param; M1 real chains"}, Expect: "sink"},
+			// cwe502-benign is FIRST because payloads[0] doubles as the
+			// baseline: a well-formed JSON object the app parses and echoes
+			// (e.g. JSON.parseObject(...).get("name")). The variant embeds
+			// the token inside the string value so the parsed echo differs
+			// from the baseline body (response-diff) AND the sink call
+			// (com.alibaba.fastjson.JSON.parseObject) records the token in
+			// its params.
+			{ID: "cwe502-benign", Value: `{"name":"joychou"}`, Notes: []string{"benign baseline; parsed object echoed by the app"}, Expect: "response-diff"},
+			{ID: "cwe502-tok", Value: `{"name":"vt` + tokenMarker + `"}`, Notes: []string{"token-carrying JSON object; echo diff + sink param"}, Expect: "response-diff"},
+			{ID: "cwe502-array", Value: `[{"name":"vt` + tokenMarker + `"}]`, Notes: []string{"parseArray variant"}, Expect: "response-diff"},
 		}
 	case "CWE-79":
 		return []Payload{
@@ -97,7 +120,16 @@ func PayloadTemplates(cwe string) []Payload {
 		}
 	case "CWE-434":
 		return []Payload{
-			{ID: "cwe434-ext", Value: "evil.jsp" + tokenMarker, Notes: []string{"extension policy bypass"}, Expect: "response-diff"},
+			// Multipart upload bodies: the app binds @RequestParam("file")
+			// MultipartFile and writes the file to disk (e.g. Files.write at
+			// the sink). The baseline uploads a benign name; the variant
+			// carries the token inside the FILENAME so the sink records the
+			// token in the target path. The entry content type must be
+			// multipart/form-data; boundary=ArtexBoundary (server side
+			// entry.content_type).
+			{ID: "cwe434-benign", Value: multipartBody("joychou.txt", "joychou"), Notes: []string{"benign upload baseline; 3xx redirect response"}, Expect: "sink"},
+			{ID: "cwe434-tok", Value: multipartBody("vt"+tokenMarker+".txt", tokenMarker), Notes: []string{"token filename: sink target path carries token"}, Expect: "sink"},
+			{ID: "cwe434-jsp", Value: multipartBody("vt"+tokenMarker+".jsp", "<%out.print(\""+tokenMarker+"\");%>"), Notes: []string{"executable-extension variant"}, Expect: "sink"},
 		}
 	case "CWE-1321":
 		return []Payload{

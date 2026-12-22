@@ -117,6 +117,12 @@ func runVerification(ctx context.Context, d dockerRunner, cfg Config, p *verifie
 			[]byte("verifier-marker "+p.Token+"\n"), 0o644)
 	}
 
+	// Docker deletes the DOCKER-ISOLATION chains when the last custom bridge
+	// network is removed; the following network create would then fail with a
+	// missing STAGE-2 chain. Recreate them defensively before every run.
+	if err := ensureIsolationChains(ctx); err != nil {
+		return blocked(ctx, d, res, fmt.Sprintf("isolation chains: %v", err))
+	}
 	netID, err := networkCreate(ctx, d, netName)
 	if err != nil {
 		return blocked(ctx, d, res, fmt.Sprintf("network create: %v", err))

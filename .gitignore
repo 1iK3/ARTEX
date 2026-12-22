@@ -79,3 +79,4 @@ Thumbs.db
 /verifier/agent/out/
 /verifier/agent/trace-smoke.jsonl
 /verifier/agent/agent-debug.txt
+verifier.exe

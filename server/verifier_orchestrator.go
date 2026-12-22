@@ -63,9 +63,9 @@ var dynamicVerifyEntries = map[string]audit.DynamicVerifyEntryConfig{
 	"CWE-22":   {Method: "GET", Path: "/read", TaintPosition: "query", QueryParam: "file"},
 	"CWE-918":  {Method: "GET", Path: "/fetch", TaintPosition: "query", QueryParam: "url"},
 	"CWE-89":   {Method: "POST", Path: "/sql", TaintPosition: "body", BodyTemplate: `{"q":"$PAYLOAD"}`},
-	"CWE-502":  {Method: "POST", Path: "/deser", TaintPosition: "body", BodyTemplate: `$PAYLOAD`},
+	"CWE-502":  {Method: "POST", Path: "/deser", TaintPosition: "body", BodyTemplate: `$PAYLOAD`, ContentType: "application/json"},
 	"CWE-79":   {Method: "GET", Path: "/echo", TaintPosition: "query", QueryParam: "q"},
-	"CWE-434":  {Method: "POST", Path: "/upload", TaintPosition: "body", BodyTemplate: `$PAYLOAD`},
+	"CWE-434":  {Method: "POST", Path: "/file/upload", TaintPosition: "body", BodyTemplate: `$PAYLOAD`, ContentType: "multipart/form-data; boundary=" + verifier.MultipartBoundary},
 	"CWE-1321": {Method: "POST", Path: "/settings", TaintPosition: "body", BodyTemplate: `$PAYLOAD`},
 }
 
@@ -92,9 +92,21 @@ func dynamicVerifyEntryFor(cwe string, dv *audit.DynamicVerifyConfig) (audit.Dyn
 			if override.BodyTemplate != "" {
 				entry.BodyTemplate = override.BodyTemplate
 			}
+			if override.ContentType != "" {
+				entry.ContentType = override.ContentType
+			}
 		}
 	}
 	return entry, ok
+}
+
+// contentTypeHeader renders the Content-Type entry field into the daemon's
+// generic header map (the daemon replays EntrySpec.Headers verbatim).
+func contentTypeHeader(contentType string) map[string]string {
+	if contentType == "" {
+		return nil
+	}
+	return map[string]string{"Content-Type": contentType}
 }
 
 // validateDynamicVerifyEligibility gates a finding for dynamic verification:
@@ -197,6 +209,7 @@ func buildVerificationPlan(taskID int64, finding *db.DBFinding, auditConfig json
 			BodyTemplate:  entry.BodyTemplate,
 			TaintPosition: entry.TaintPosition,
 			QueryParam:    entry.QueryParam,
+			Headers:       contentTypeHeader(entry.ContentType),
 		},
 		Payloads: verifier.PayloadsForFinding(finding.CWEID, token),
 		Probe: verifier.ProbeSpec{

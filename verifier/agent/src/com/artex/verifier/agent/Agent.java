@@ -47,7 +47,14 @@ public final class Agent implements ClassFileTransformer {
     private static final String RECORD_DESC =
             "(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V";
 
-    /** class(/) -> (methodName -> sink label) */
+    /**
+     * Sink table: class(/) -> (methodName -> sink label).
+     * M0: OS command / file / URL / JNDI / XML decode; M1: mysql 8.x + 5.1
+     * JDBC statement families; M2: cookie init (stored XSS), fastjson +
+     * ObjectInputStream deserialization, DriverManager + postgres + mariadb
+     * JDBC families. The premain retransform pass covers classes already
+     * loaded before the agent (java.base / java.sql).
+     */
     private static final Map<String, Map<String, String>> SINKS = new HashMap<String, Map<String, String>>();
 
     static {
@@ -106,6 +113,38 @@ public final class Agent implements ClassFileTransformer {
         addSink("com/mysql/jdbc/PreparedStatement", "setObject", "PreparedStatement.setObject");
         addSink("com/mysql/jdbc/PreparedStatement", "setInt", "PreparedStatement.setInt");
         addSink("com/mysql/jdbc/PreparedStatement", "setBytes", "PreparedStatement.setBytes");
+        // M2-2: stored-XSS (cookie write) and deserialization sinks. Cookie
+        // <init> records the name+value args (the value carries the taint);
+        // fastjson parse* covers JSON deserialization; ObjectInputStream
+        // readObject/readUnshared covers native Java deserialization.
+        addSink("javax/servlet/http/Cookie", "<init>", "Cookie.init");
+        addSink("java/io/ObjectInputStream", "readObject", "ObjectInputStream.readObject");
+        addSink("java/io/ObjectInputStream", "readUnshared", "ObjectInputStream.readUnshared");
+        addSink("com/alibaba/fastjson/JSON", "parseObject", "JSON.parseObject");
+        addSink("com/alibaba/fastjson/JSON", "parse", "JSON.parse");
+        addSink("com/alibaba/fastjson/JSON", "parseArray", "JSON.parseArray");
+        // M2-3: JDBC driver-manager entry point plus the postgres and mariadb
+        // driver families (mirrors the mysql 8.x/5.1 sets above).
+        addSink("java/sql/DriverManager", "getConnection", "DriverManager.getConnection");
+        addSink("org/postgresql/jdbc/PgConnection", "prepareStatement", "Connection.prepareStatement");
+        addSink("org/postgresql/jdbc/PgStatement", "executeQuery", "Statement.executeQuery");
+        addSink("org/postgresql/jdbc/PgStatement", "execute", "Statement.execute");
+        addSink("org/postgresql/jdbc/PgStatement", "executeUpdate", "Statement.executeUpdate");
+        addSink("org/postgresql/jdbc/PgPreparedStatement", "setString", "PreparedStatement.setString");
+        addSink("org/postgresql/jdbc/PgPreparedStatement", "setObject", "PreparedStatement.setObject");
+        addSink("org/postgresql/jdbc/PgPreparedStatement", "setInt", "PreparedStatement.setInt");
+        addSink("org/postgresql/jdbc/PgPreparedStatement", "setBytes", "PreparedStatement.setBytes");
+        addSink("org/mariadb/jdbc/MariaDbConnection", "prepareStatement", "Connection.prepareStatement");
+        addSink("org/mariadb/jdbc/MariaDbStatement", "executeQuery", "Statement.executeQuery");
+        addSink("org/mariadb/jdbc/MariaDbStatement", "execute", "Statement.execute");
+        addSink("org/mariadb/jdbc/MariaDbStatement", "executeUpdate", "Statement.executeUpdate");
+        addSink("org/mariadb/jdbc/MariaDbPreparedStatement", "setString", "PreparedStatement.setString");
+        addSink("org/mariadb/jdbc/MariaDbPreparedStatement", "setObject", "PreparedStatement.setObject");
+        addSink("org/mariadb/jdbc/MariaDbPreparedStatement", "setInt", "PreparedStatement.setInt");
+        addSink("org/mariadb/jdbc/MariaDbPreparedStatement", "setBytes", "PreparedStatement.setBytes");
+        addSink("org/mariadb/jdbc/MariaDbServerPreparedStatement", "executeQuery", "PreparedStatement.executeQuery");
+        addSink("org/mariadb/jdbc/MariaDbServerPreparedStatement", "execute", "PreparedStatement.execute");
+        addSink("org/mariadb/jdbc/MariaDbServerPreparedStatement", "executeUpdate", "PreparedStatement.executeUpdate");
     }
 
     private static void addSink(String cls, String method, String label) {
@@ -236,19 +275,21 @@ public final class Agent implements ClassFileTransformer {
             if (label == null) {
                 return mv;
             }
-            return new SinkMethodVisitor(mv, access, desc, label);
+            return new SinkMethodVisitor(mv, access, name, desc, label);
         }
     }
 
     /** Emits {@code VerifierProbe.record(...)} at method entry. */
     private static final class SinkMethodVisitor extends MethodVisitor {
         private final int access;
+        private final String name;
         private final Type[] argTypes;
         private final String label;
 
-        SinkMethodVisitor(MethodVisitor mv, int access, String desc, String label) {
+        SinkMethodVisitor(MethodVisitor mv, int access, String name, String desc, String label) {
             super(Opcodes.ASM9, mv);
             this.access = access;
+            this.name = name;
             this.argTypes = Type.getArgumentTypes(desc);
             this.label = label;
         }
@@ -269,10 +310,16 @@ public final class Agent implements ClassFileTransformer {
                 return;
             }
             boolean isStatic = (access & Opcodes.ACC_STATIC) != 0;
+            // Constructors: `this` is uninitialized at visitCode entry and the
+            // verifier forbids passing uninitializedThis to any method other
+            // than the current class <init> (JVMS 4.10.1.9) — passing it to
+            // VerifierProbe.record would fail the class with VerifyError.
+            // Record the argument list only (the tainted value is an arg).
+            boolean isCtor = "<init>".equals(name);
             // slots: instance methods start with `this` at slot 0
             int slot = isStatic ? 0 : 1;
             int argIdx = 0;
-            if (!isStatic) {
+            if (!isStatic && !isCtor) {
                 pushArg(Type.getObjectType("java/lang/Object"), 0, true);
                 argIdx = 1;
             }

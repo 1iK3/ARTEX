@@ -70,6 +70,49 @@ func TestBuildVerificationPlanEntriesOverride(t *testing.T) {
 	}
 }
 
+// TestBuildVerificationPlanContentType covers M2-2: body-carrying entries
+// map their content type into the replay headers (the daemon replays
+// EntrySpec.Headers verbatim), and the JSON / multipart payload families are
+// wired for CWE-502 / CWE-434.
+func TestBuildVerificationPlanContentType(t *testing.T) {
+	cfg := `{"source_type":"local","local_path":"/workspaces/java-sec-code","depth":"quick","dynamic_verify":{"enabled":true,"languages":["java"],"max_findings":5,"app":{"jar":"/tmp/java-sec-code.jar","port":8788},"entries":{"CWE-502":{"path":"/fastjson/deserialize","body_template":"$PAYLOAD","content_type":"application/json"},"CWE-434":{"path":"/upload","body_template":"$PAYLOAD","content_type":"multipart/form-data; boundary=ArtexBoundary"}}}}`
+	taskID := int64(9)
+
+	plan, _, err := buildVerificationPlan(taskID, dynvFinding(taskID, "CWE-502", "Fastjson.java", "candidate"), json.RawMessage(cfg))
+	if err != nil {
+		t.Fatalf("CWE-502 plan: %v", err)
+	}
+	if plan.Entry.Headers["Content-Type"] != "application/json" {
+		t.Errorf("CWE-502 content type = %q", plan.Entry.Headers["Content-Type"])
+	}
+	var tokJSON bool
+	for _, p := range plan.Payloads {
+		if p.ID == "cwe502-tok" && strings.Contains(p.Value, plan.Token) {
+			tokJSON = true
+		}
+	}
+	if !tokJSON {
+		t.Errorf("CWE-502 payloads = %+v", plan.Payloads)
+	}
+
+	plan434, _, err := buildVerificationPlan(taskID, dynvFinding(taskID, "CWE-434", "FileUpload.java", "candidate"), json.RawMessage(cfg))
+	if err != nil {
+		t.Fatalf("CWE-434 plan: %v", err)
+	}
+	if plan434.Entry.Headers["Content-Type"] != "multipart/form-data; boundary=ArtexBoundary" {
+		t.Errorf("CWE-434 content type = %q", plan434.Entry.Headers["Content-Type"])
+	}
+	var tokUpload bool
+	for _, p := range plan434.Payloads {
+		if p.ID == "cwe434-tok" && strings.Contains(p.Value, "ArtexBoundary") && strings.Contains(p.Value, plan434.Token) {
+			tokUpload = true
+		}
+	}
+	if !tokUpload {
+		t.Errorf("CWE-434 payloads = %+v", plan434.Payloads)
+	}
+}
+
 // TestBuildVerificationPlanServices verifies M1 sidecar services are carried
 // into the daemon plan with the readiness contract intact.
 func TestBuildVerificationPlanServices(t *testing.T) {

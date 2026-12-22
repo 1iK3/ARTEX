@@ -256,3 +256,39 @@ func TestApplyAuditFindingVerificationBatchRejectsForeignOrFinalFindings(t *test
 		t.Fatalf("rejected plan still updated findings: %v", store.updated)
 	}
 }
+
+// TestApplyAuditFindingVerificationBatchRefutedAppeal covers M2-1: a refuted
+// finding (a not_reproduced dynamic verdict wrote it back) may be restored to
+// confirmed ONLY through an explicit manual appeal carrying evidence.
+func TestApplyAuditFindingVerificationBatchRefutedAppeal(t *testing.T) {
+	taskID := int64(10)
+	store := &fakeAuditVerificationStore{findings: map[int64]*db.DBFinding{
+		1: {ID: 1, TaskID: &taskID, Verification: "refuted"},
+	}}
+	// A plain batch confirm without evidence must not resurrect a refuted
+	// finding silently.
+	plan := auditFindingVerificationBatchPlan{
+		FindingIDs: []int64{1}, Verification: "confirmed", Method: "manual", Evidence: "",
+	}
+	if err := applyAuditFindingVerificationBatch(t.Context(), store, taskID, plan); err == nil {
+		t.Fatal("refuted finding accepted without appeal evidence")
+	}
+	// An iast-method "confirm" is a verdict writeback, not an appeal.
+	plan = auditFindingVerificationBatchPlan{
+		FindingIDs: []int64{1}, Verification: "confirmed", Method: "iast", Evidence: "runtime verdict",
+	}
+	if err := applyAuditFindingVerificationBatch(t.Context(), store, taskID, plan); err == nil {
+		t.Fatal("refuted finding accepted with iast method")
+	}
+	// The explicit manual appeal with evidence is allowed.
+	plan = auditFindingVerificationBatchPlan{
+		FindingIDs: []int64{1}, Verification: "confirmed", Method: "manual",
+		Evidence: "入口覆盖缺口已修复：动态验证 partial 修正为 confirmed",
+	}
+	if err := applyAuditFindingVerificationBatch(t.Context(), store, taskID, plan); err != nil {
+		t.Fatalf("manual appeal rejected: %v", err)
+	}
+	if len(store.updated) != 1 || store.updated[0] != 1 {
+		t.Fatalf("updated = %v", store.updated)
+	}
+}

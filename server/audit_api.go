@@ -158,7 +158,11 @@ func applyAuditFindingVerificationBatch(
 		if current == "" {
 			current = audit.VerificationUnverified
 		}
-		if current != audit.VerificationCandidate && current != audit.VerificationUnverified {
+		appeal := current == audit.VerificationRefuted &&
+			plan.Verification == audit.VerificationConfirmed &&
+			plan.Method == audit.MethodManual &&
+			strings.TrimSpace(plan.Evidence) != ""
+		if current != audit.VerificationCandidate && current != audit.VerificationUnverified && !appeal {
 			return fmt.Errorf("%w: finding %d is %q", errAuditFindingNotCandidate, findingID, current)
 		}
 	}
