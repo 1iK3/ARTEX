@@ -98,19 +98,36 @@ type isolation struct {
 	sinkPort    int
 }
 
-// setup installs: (1) DNAT of tcp/9394 from the bridge → host gateway (so any
-// 9394-targeting outbound lands on the egress sink), (2) a blanket REJECT of
-// all other forwarded traffic leaving the bridge (container egress = deny).
-func (i *isolation) setup(ctx context.Context) error {
-	if err := iptables(ctx,
-		"-t", "nat", "-A", "PREROUTING", "-i", i.bridgeIface,
-		"-p", "tcp", "--dport", fmt.Sprint(i.sinkPort),
-		"-j", "DNAT", "--to-destination", fmt.Sprintf("%s:%d", i.gatewayIP, i.sinkPort)); err != nil {
-		return fmt.Errorf("nat DNAT rule: %w", err)
+// isolationRules returns the iptables argv lists in insertion order.
+//
+// Order matters: docker enables net.bridge.bridge-nf-call-iptables, so
+// bridge-local traffic (app ↔ sidecar services on the same bridge) traverses
+// the FORWARD chain. Every -I inserts at position 1, so the last -I wins the
+// top slot. The blanket REJECT must therefore be inserted FIRST and the
+// bridge-local ACCEPT LAST, yielding FORWARD = [ACCEPT br→br, REJECT from
+// br, docker rules…] — bridge-local traffic allowed, all other container
+// egress denied, and 9394-targeting outbound lands on the egress sink via
+// the nat PREROUTING DNAT (host-destined, so it never reaches FORWARD).
+func isolationRules(bridgeIface string, sinkPort int, gatewayIP string) [][]string {
+	return [][]string{
+		{"-I", "FORWARD", "-i", bridgeIface, "-j", "REJECT"},
+		{"-t", "nat", "-A", "PREROUTING", "-i", bridgeIface,
+			"-p", "tcp", "--dport", fmt.Sprint(sinkPort),
+			"-j", "DNAT", "--to-destination", fmt.Sprintf("%s:%d", gatewayIP, sinkPort)},
+		{"-I", "FORWARD", "-i", bridgeIface, "-o", bridgeIface, "-j", "ACCEPT"},
 	}
-	if err := iptables(ctx,
-		"-I", "FORWARD", "-i", i.bridgeIface, "-j", "REJECT"); err != nil {
-		return fmt.Errorf("FORWARD reject rule: %w", err)
+}
+
+// setup installs the isolation rules: bridge-local ACCEPT (sidecar services
+// talk to the app and vice versa over docker DNS on the same bridge), DNAT of
+// tcp/9394 from the bridge → host gateway (so any 9394-targeting outbound
+// lands on the egress sink), and a blanket REJECT of all other forwarded
+// traffic leaving the bridge (container egress = deny).
+func (i *isolation) setup(ctx context.Context) error {
+	for _, args := range isolationRules(i.bridgeIface, i.sinkPort, i.gatewayIP) {
+		if err := iptables(ctx, args...); err != nil {
+			return fmt.Errorf("iptables rule %v: %w", args, err)
+		}
 	}
 	return nil
 }
@@ -120,6 +137,7 @@ func (i *isolation) teardown(ctx context.Context) {
 	_ = iptables(ctx, "-t", "nat", "-D", "PREROUTING", "-i", i.bridgeIface,
 		"-p", "tcp", "--dport", fmt.Sprint(i.sinkPort),
 		"-j", "DNAT", "--to-destination", fmt.Sprintf("%s:%d", i.gatewayIP, i.sinkPort))
+	_ = iptables(ctx, "-D", "FORWARD", "-i", i.bridgeIface, "-o", i.bridgeIface, "-j", "ACCEPT")
 }
 
 func iptables(ctx context.Context, args ...string) error {

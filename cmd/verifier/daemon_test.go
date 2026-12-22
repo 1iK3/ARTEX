@@ -347,6 +347,76 @@ func TestWaitHealthTimesOutOnSilence(t *testing.T) {
 	}
 }
 
+// TestContainerRunArgsServiceVariants pins the hardening split between app
+// containers (read-only + cap-drop + nobody) and trusted sidecars (keep
+// entrypoint/caps; extra tmpfs only when configured).
+func TestContainerRunArgsServiceVariants(t *testing.T) {
+	app := containerRunArgs(&containerSpec{
+		Name: "app", Network: "n", Image: "img:tag",
+		Command:  []string{"java", "-jar", "/app/app.jar"},
+		MountsRO: []string{"/a:/a:ro"},
+		MemoryMB: 1024, CPUs: 1, User: "65534:65534",
+		ReadOnly: true, CapDropAll: true,
+	})
+	for _, want := range []string{"--read-only", "--cap-drop=ALL", "--user", "65534:65534", "--security-opt", "no-new-privileges"} {
+		if !slices.Contains(app, want) {
+			t.Fatalf("app args lack %q: %v", want, app)
+		}
+	}
+
+	svc := containerRunArgs(&containerSpec{
+		Name: "mysql-svc", Network: "n", Image: "mysql:5.7",
+		Env:      map[string]string{"MYSQL_ROOT_PASSWORD": "root"},
+		MemoryMB: 512, CPUs: 0.5,
+		Tmpfs: []string{"/var/lib/mysql"},
+	})
+	for _, forbidden := range []string{"--read-only", "--cap-drop=ALL", "--user", "--entrypoint"} {
+		if slices.Contains(svc, forbidden) {
+			t.Fatalf("service args must not contain %q: %v", forbidden, svc)
+		}
+	}
+	if !slices.Contains(svc, "--tmpfs") || svc[slices.Index(svc, "--tmpfs")+1] != "/var/lib/mysql" {
+		t.Fatalf("service args lack configured tmpfs: %v", svc)
+	}
+	if svc[len(svc)-1] != "mysql:5.7" {
+		t.Fatalf("service image tail = %v", svc[len(svc)-3:])
+	}
+}
+
+// TestWaitTCP verifies the sidecar readiness probe: an accepting listener
+// succeeds, a silent port fails when the context expires.
+func TestWaitTCP(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := waitTCP(ctx, "127.0.0.1", ln.Addr().(*net.TCPAddr).Port); err != nil {
+		t.Fatalf("waitTCP on open listener: %v", err)
+	}
+
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel2()
+	start := time.Now()
+	if err := waitTCP(ctx2, "127.0.0.1", 1); err == nil {
+		t.Fatal("expected timeout on closed port")
+	}
+	if time.Since(start) < 1900*time.Millisecond {
+		t.Fatalf("expected near-timeout wait, got %v", time.Since(start))
+	}
+}
+
 func io_ReadAll(req *http.Request) string {
 	b, _ := io_readAll(req.Body)
 	return string(b)

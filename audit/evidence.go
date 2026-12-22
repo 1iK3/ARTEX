@@ -37,6 +37,9 @@ type CodeEvidence struct {
 	Analysis      Analysis           `json:"analysis"`
 	DedupeKey     string             `json:"dedupe_key,omitempty"`
 	SinkSites     []SinkSiteRef      `json:"sink_sites,omitempty"`
+	// DynamicValidations lists finding_dynamic_validations ids whose IAST runs
+	// exercised this finding (M1: evidence backlink; newest first, capped).
+	DynamicValidations []int64 `json:"dynamic_validations,omitempty"`
 }
 
 // SinkSiteRef records one sink site of a defect group. A defect may span
@@ -516,6 +519,32 @@ func dedupeSymbol(s string) string {
 		return short[i+1:]
 	}
 	return short
+}
+
+// MaxDynamicValidationRefs caps the dynamic_validations backlink list (M1:
+// newest first; older records stay in finding_dynamic_validations itself).
+const MaxDynamicValidationRefs = 8
+
+// AppendDynamicValidation returns ev with validationID added to
+// DynamicValidations: deduped, newest first, capped at
+// MaxDynamicValidationRefs. It never mutates its argument.
+func AppendDynamicValidation(ev CodeEvidence, validationID int64) CodeEvidence {
+	if validationID <= 0 {
+		return ev
+	}
+	out := make([]int64, 0, len(ev.DynamicValidations)+1)
+	out = append(out, validationID)
+	for _, id := range ev.DynamicValidations {
+		if id == validationID {
+			continue
+		}
+		out = append(out, id)
+		if len(out) >= MaxDynamicValidationRefs {
+			break
+		}
+	}
+	ev.DynamicValidations = out
+	return ev
 }
 
 // MarshalCodeEvidence serializes ev for the findings.code_evidence column. It

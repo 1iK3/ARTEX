@@ -103,6 +103,31 @@ type DynamicVerifyConfig struct {
 	// CWE id. Real applications expose different routes than the demo testapp;
 	// empty fields fall back to the built-in template values.
 	Entries map[string]*DynamicVerifyEntryConfig `json:"entries,omitempty"`
+	// Services are trusted dependency containers (e.g. MySQL sidecar) started
+	// on the same isolated bridge as the app. They are reached by container
+	// name via docker DNS; bridge-local traffic is ACCEPTed by the isolation
+	// rules while external egress stays denied. M1 addition (立项 M1-1).
+	Services []DynamicVerifyService `json:"services,omitempty"`
+}
+
+// DynamicVerifyService is one trusted sidecar container for a verification run.
+type DynamicVerifyService struct {
+	// Name is the docker container name, which doubles as the DNS hostname the
+	// app uses (e.g. "mysql-svc" → jdbc:mysql://mysql-svc:3306/...).
+	Name string `json:"name"`
+	// Image must be present locally on the daemon host (no pulls). The
+	// allowlist check applies to service images too.
+	Image string `json:"image"`
+	// Command overrides the image command (argv-only). Empty = image default.
+	Command []string `json:"command,omitempty"`
+	// Env is the service environment (e.g. MYSQL_ROOT_PASSWORD).
+	Env map[string]string `json:"env,omitempty"`
+	// Files are read-only mounts, container path => host path (e.g. an init
+	// SQL seed file).
+	Files map[string]string `json:"files,omitempty"`
+	// ReadyPort, when > 0, is a TCP port the daemon dials until the service
+	// accepts connections before the app starts. 0 = no readiness wait.
+	ReadyPort int `json:"ready_port,omitempty"`
 }
 
 // DynamicVerifyEntryConfig overrides one built-in replay entry template.
@@ -375,6 +400,47 @@ func NormalizeDynamicVerifyConfig(cfg *DynamicVerifyConfig) *DynamicVerifyConfig
 		}
 		out.Entries = entries
 	}
+	if len(out.Services) > 0 {
+		services := make([]DynamicVerifyService, 0, len(out.Services))
+		for _, s := range out.Services {
+			s.Name = strings.TrimSpace(s.Name)
+			s.Image = strings.TrimSpace(s.Image)
+			cmd := make([]string, 0, len(s.Command))
+			for _, arg := range s.Command {
+				if arg = strings.TrimSpace(arg); arg != "" {
+					cmd = append(cmd, arg)
+				}
+			}
+			s.Command = cmd
+			if len(s.Env) > 0 {
+				env := make(map[string]string, len(s.Env))
+				for k, v := range s.Env {
+					k = strings.TrimSpace(k)
+					if k == "" {
+						continue
+					}
+					env[k] = v
+				}
+				s.Env = env
+			}
+			if len(s.Files) > 0 {
+				files := make(map[string]string, len(s.Files))
+				for ctr, host := range s.Files {
+					ctr, host = strings.TrimSpace(ctr), strings.TrimSpace(host)
+					if ctr == "" || host == "" {
+						continue
+					}
+					files[ctr] = host
+				}
+				s.Files = files
+			}
+			if s.Name == "" || s.Image == "" {
+				continue // drop malformed entries rather than fail the whole config
+			}
+			services = append(services, s)
+		}
+		out.Services = services
+	}
 	return &out
 }
 
@@ -415,6 +481,23 @@ func validateDynamicVerifyConfig(cfg *DynamicVerifyConfig) error {
 		case "", "query", "body", "path", "header":
 		default:
 			return fmt.Errorf("dynamic_verify.entries[%s].taint_position 必须是 query|body|path|header", cwe)
+		}
+	}
+	seen := make(map[string]bool, len(cfg.Services))
+	for _, s := range cfg.Services {
+		name := strings.TrimSpace(s.Name)
+		if name == "" {
+			return errors.New("dynamic_verify.services[].name 不能为空")
+		}
+		if seen[name] {
+			return fmt.Errorf("dynamic_verify.services: 容器名 %q 重复", name)
+		}
+		seen[name] = true
+		if strings.TrimSpace(s.Image) == "" {
+			return fmt.Errorf("dynamic_verify.services[%s].image 不能为空", name)
+		}
+		if s.ReadyPort < 0 || s.ReadyPort > 65535 {
+			return fmt.Errorf("dynamic_verify.services[%s].ready_port 必须在 0..65535 之间", name)
 		}
 	}
 	return nil

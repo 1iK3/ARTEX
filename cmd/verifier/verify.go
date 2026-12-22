@@ -7,11 +7,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,9 +30,12 @@ type containerSpec struct {
 	Env        map[string]string
 	MountsRO   []string // host:container:ro
 	MountsRW   []string // host:container:rw
+	Tmpfs      []string // extra --tmpfs specs (read-only containers)
 	MemoryMB   int64
 	CPUs       float64
 	User       string
+	ReadOnly   bool // --read-only + default /tmp tmpfs (app containers)
+	CapDropAll bool // --cap-drop=ALL (app containers; services keep NO_NEW_PRIVS only)
 }
 
 // probeMounts returns the read-only mounts for the agent jar plus its
@@ -74,7 +79,14 @@ func runVerification(ctx context.Context, d dockerRunner, cfg Config, p *verifie
 	ctrName := "verifier-" + shortID
 	tracePath := filepath.Join(outDir, "traces.jsonl")
 
+	// Sidecar service container ids are collected here so the deferred cleanup
+	// (declared below) can remove them even when the run is blocked early.
+	var serviceIDs []string
+
 	cleanup := func() {
+		for _, id := range serviceIDs {
+			_ = containerRemoveForce(context.Background(), d, id)
+		}
 		_ = containerRemoveForce(context.Background(), d, ctrName)
 		_ = networkRemove(context.Background(), d, netName)
 	}
@@ -120,6 +132,45 @@ func runVerification(ctx context.Context, d dockerRunner, cfg Config, p *verifie
 	}
 	defer iso.teardown(context.Background())
 
+	// M1: sidecar services (MySQL etc.) join the same bridge and are reached
+	// by container name via docker DNS; bridge-local forwarding is ACCEPTed
+	// by the isolation rules, external egress stays denied. Services start
+	// BEFORE the app so its first connection (e.g. Hikari pool) succeeds.
+	for i := range p.Services {
+		svc := &p.Services[i]
+		ready := svc.Ready.TimeoutNS
+		if ready <= 0 {
+			ready = defaultReadyTimeout
+		}
+		sspec := &containerSpec{
+			Name:       svc.Name,
+			Network:    netName,
+			Image:      svc.Image.Name,
+			Command:    svc.Command,
+			Env:        svc.Env,
+			MountsRO:   appFileMounts(svc.Files),
+			MemoryMB:   int64(p.Budget.MemoryMB),
+			CPUs:       p.Budget.CPUs,
+			CapDropAll: false, // services keep their entrypoint + caps (mysql init chowns)
+		}
+		sid, err := containerCreateStart(ctx, d, sspec)
+		if err != nil {
+			return blocked(ctx, d, res, fmt.Sprintf("service %s: %v", svc.Name, err))
+		}
+		serviceIDs = append(serviceIDs, sid)
+		if svc.Ready.Port > 0 {
+			sip, err := containerIP(ctx, d, sid)
+			if err != nil {
+				return blocked(ctx, d, res, fmt.Sprintf("service %s ip: %v", svc.Name, err))
+			}
+			readyCtx, cancel := context.WithTimeout(ctx, ready)
+			defer cancel()
+			if err := waitTCP(readyCtx, sip, svc.Ready.Port); err != nil {
+				return blocked(ctx, d, res, fmt.Sprintf("service %s ready: %v", svc.Name, err))
+			}
+		}
+	}
+
 	// Probe + app mounts. AppSpec.Files maps container path -> host path;
 	// docker binds host:container, so the string is value:key:ro.
 	mountsRO := probeMounts(p.Probe)
@@ -147,6 +198,8 @@ func runVerification(ctx context.Context, d dockerRunner, cfg Config, p *verifie
 		MemoryMB:   int64(p.Budget.MemoryMB),
 		CPUs:       p.Budget.CPUs,
 		User:       "65534:65534", // nobody
+		ReadOnly:   true,
+		CapDropAll: true,
 	}
 	cid, err := containerCreateStart(ctx, d, spec)
 	if err != nil {
@@ -235,6 +288,23 @@ func noProxyClient(timeout time.Duration) *http.Client {
 	return &http.Client{
 		Timeout:   timeout,
 		Transport: &http.Transport{Proxy: nil},
+	}
+}
+
+// waitTCP polls a TCP port until it accepts a connection or the context
+// expires — sidecar readiness (e.g. MySQL) before the app starts.
+func waitTCP(ctx context.Context, host string, port int) error {
+	for {
+		conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(port)), 3*time.Second)
+		if err == nil {
+			conn.Close()
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("port %s:%d not ready: %w", host, port, ctx.Err())
+		case <-time.After(2 * time.Second):
+		}
 	}
 }
 

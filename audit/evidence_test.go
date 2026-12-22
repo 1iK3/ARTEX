@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -512,5 +513,33 @@ func TestCodeEvidenceSinkSitesValidation(t *testing.T) {
 		if err := ValidateCodeEvidence(ev); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Fatalf("%s: error = %v, want containing %q", tc.name, err, tc.want)
 		}
+	}
+}
+
+func TestAppendDynamicValidation(t *testing.T) {
+	var ev CodeEvidence
+	ev = AppendDynamicValidation(ev, 3)
+	ev = AppendDynamicValidation(ev, 7)
+	if got := ev.DynamicValidations; len(got) != 2 || got[0] != 7 || got[1] != 3 {
+		t.Fatalf("newest-first append = %v, want [7 3]", got)
+	}
+	// dedupe keeps the newest position
+	ev = AppendDynamicValidation(ev, 3)
+	if got := ev.DynamicValidations; len(got) != 2 || got[0] != 3 || got[1] != 7 {
+		t.Fatalf("dedupe = %v, want [3 7]", got)
+	}
+	// cap at MaxDynamicValidationRefs, newest first
+	for i := int64(10); i < 10+MaxDynamicValidationRefs+3; i++ {
+		ev = AppendDynamicValidation(ev, i)
+	}
+	if got := ev.DynamicValidations; len(got) != MaxDynamicValidationRefs {
+		t.Fatalf("capped length = %d, want %d", len(got), MaxDynamicValidationRefs)
+	} else if got[0] != 20 || got[len(got)-1] != 13 {
+		t.Fatalf("capped order = %v, want [20 19 18 17 16 15 14 13]", got)
+	}
+	// invalid ids are ignored
+	before := ev.DynamicValidations
+	if got := AppendDynamicValidation(ev, 0); !reflect.DeepEqual(got.DynamicValidations, before) {
+		t.Fatalf("validation id 0 changed the list: %v", got.DynamicValidations)
 	}
 }

@@ -183,6 +183,7 @@ func buildVerificationPlan(taskID int64, finding *db.DBFinding, auditConfig json
 		TaskID:          taskID,
 		CWE:             finding.CWEID,
 		Image:           verifier.ImageRef{Name: dv.Image},
+		Services:        verificationServices(dv),
 		App: verifier.AppSpec{
 			Command:      appCommand,
 			Port:         port,
@@ -213,6 +214,31 @@ func buildVerificationPlan(taskID int64, finding *db.DBFinding, auditConfig json
 		},
 	}
 	return plan, dv, nil
+}
+
+// verificationServices maps the task-level sidecar config to the daemon plan
+// contract. Default readiness timeout: 120s (sidecars boot fast; MySQL's own
+// init scripts are the slow part and are covered by the run budget).
+func verificationServices(dv *audit.DynamicVerifyConfig) []verifier.ServiceSpec {
+	if dv == nil || len(dv.Services) == 0 {
+		return nil
+	}
+	services := make([]verifier.ServiceSpec, 0, len(dv.Services))
+	for _, s := range dv.Services {
+		spec := verifier.ServiceSpec{
+			Name:    s.Name,
+			Image:   verifier.ImageRef{Name: s.Image},
+			Command: append([]string(nil), s.Command...),
+			Env:     s.Env,
+			Files:   s.Files,
+		}
+		if s.ReadyPort > 0 {
+			timeout := 120 * time.Second
+			spec.Ready = verifier.ServiceReady{Port: s.ReadyPort, TimeoutNS: timeout}
+		}
+		services = append(services, spec)
+	}
+	return services
 }
 
 // ---------------------------------------------------------------- daemon ----
@@ -363,6 +389,15 @@ func (s *Server) runVerification(v *db.DynamicValidation, plan *verifier.Plan) {
 	); err != nil {
 		// Evidence storage is the audit trail; verdict application below still runs.
 		s.logf("dynamic-verify: persist result failed: %v", err)
+	}
+
+	// M1: point the finding at the validation rows that exercised it. The
+	// backlink is appended for every completed run, regardless of verdict, so a
+	// finding's evidence shows its full IAST history (newest first, capped).
+	if err := s.m.pg.AppendFindingDynamicValidation(
+		context.Background(), plan.TaskID, plan.FindingID, v.ID,
+	); err != nil {
+		s.logf("dynamic-verify: append validation backlink failed: %v", err)
 	}
 
 	reasonForFinding := fmt.Sprintf(

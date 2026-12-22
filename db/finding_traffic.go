@@ -948,6 +948,85 @@ func (d *DB) SetFindingReportVersionByNodeID(ctx context.Context, nodeID int64, 
 	return
 }
 
+// AppendFindingDynamicValidation records an IAST validation id in the finding's
+// code_evidence.dynamic_validations backlink (M1: the validation row itself
+// stays the source of truth; this list only lets a finding point at the runs
+// that exercised it). The list is deduped, newest first, capped at
+// audit.MaxDynamicValidationRefs. Ownership is enforced in the same transaction
+// and the exploration node payload is kept in sync when present.
+func (d *DB) AppendFindingDynamicValidation(ctx context.Context, taskID, findingID, validationID int64) error {
+	if taskID <= 0 || findingID <= 0 || validationID <= 0 {
+		return fmt.Errorf("task_id/finding_id/validation_id 必须为正整数")
+	}
+	return d.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
+		var nodeID sql.NullInt64
+		var raw []byte
+		err := tx.QueryRowContext(ctx,
+			`SELECT node_id, code_evidence FROM findings WHERE id=$1 AND task_id=$2 FOR UPDATE`,
+			findingID, taskID).Scan(&nodeID, &raw)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrFindingNotFound
+		}
+		if err != nil {
+			return err
+		}
+
+		var ev audit.CodeEvidence
+		if len(bytes.TrimSpace(raw)) > 0 {
+			if err := json.Unmarshal(raw, &ev); err != nil {
+				return fmt.Errorf("decode finding code_evidence: %w", err)
+			}
+		}
+		encoded, err := audit.MarshalCodeEvidence(audit.AppendDynamicValidation(ev, validationID))
+		if err != nil {
+			return fmt.Errorf("encode finding code_evidence: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE findings SET code_evidence=$3::jsonb WHERE id=$1 AND task_id=$2`,
+			findingID, taskID, string(jsonbClean(encoded))); err != nil {
+			return err
+		}
+
+		if !nodeID.Valid {
+			return nil
+		}
+		var payloadRaw []byte
+		err = tx.QueryRowContext(ctx, `
+SELECT payload FROM exploration_nodes
+WHERE id=$1
+  AND exploration_id=(SELECT exploration_id FROM tasks WHERE id=$2)
+FOR UPDATE`, nodeID.Int64, taskID).Scan(&payloadRaw)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: finding node %d 不属于任务 %d", ErrFindingNotFound, nodeID.Int64, taskID)
+		}
+		if err != nil {
+			return err
+		}
+		payload := map[string]any{}
+		if len(bytes.TrimSpace(payloadRaw)) > 0 {
+			if err := json.Unmarshal(payloadRaw, &payload); err != nil {
+				return fmt.Errorf("decode finding node payload: %w", err)
+			}
+			if payload == nil {
+				payload = map[string]any{}
+			}
+		}
+		var stored map[string]any
+		if err := json.Unmarshal(encoded, &stored); err != nil {
+			return fmt.Errorf("decode encoded code_evidence: %w", err)
+		}
+		payload["code_evidence"] = stored
+		nodeJSON, err := json.Marshal(payload)
+		if err != nil {
+			return fmt.Errorf("encode finding node payload: %w", err)
+		}
+		_, err = tx.ExecContext(ctx,
+			`UPDATE exploration_nodes SET payload=$2::jsonb WHERE id=$1`,
+			nodeID.Int64, string(jsonbClean(nodeJSON)))
+		return err
+	})
+}
+
 // UpdateFindingVerification applies an independent verification verdict to one
 // code-audit finding owned by taskID. It updates the standalone findings row
 // (verification + code_evidence.verification/confidence) and, when the finding

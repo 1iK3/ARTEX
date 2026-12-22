@@ -341,3 +341,73 @@ func TestValidateConfigLocalRootsAllowMultiple(t *testing.T) {
 		t.Fatalf("ValidateConfig() = %v, want nil", err)
 	}
 }
+
+// TestNormalizeDynamicVerifyServices covers M1 sidecar normalization: empty
+// fields are trimmed, malformed entries dropped, valid entries preserved with
+// defaults intact.
+func TestNormalizeDynamicVerifyServices(t *testing.T) {
+	cfg := NormalizeDynamicVerifyConfig(&DynamicVerifyConfig{
+		Enabled: true,
+		Services: []DynamicVerifyService{
+			{Name: "  mysql-svc ", Image: "mysql:5.7", Env: map[string]string{"MYSQL_ROOT_PASSWORD": "root"}, ReadyPort: 3306},
+			{Name: "bad-no-image"},
+			{Name: "  ", Image: "img:1"},
+			{Name: "cmd-svc", Image: "img:2", Command: []string{" ", "mysqld", "  "}, Files: map[string]string{"/a": "/b", "": "/c", "/d": ""}},
+		},
+	})
+	if cfg == nil {
+		t.Fatal("normalize returned nil")
+	}
+	if len(cfg.Services) != 2 {
+		t.Fatalf("services = %+v, want 2 (malformed dropped)", cfg.Services)
+	}
+	first := cfg.Services[0]
+	if first.Name != "mysql-svc" || first.Image != "mysql:5.7" || first.ReadyPort != 3306 {
+		t.Errorf("service[0] = %+v", first)
+	}
+	cmd := cfg.Services[1]
+	if len(cmd.Command) != 1 || cmd.Command[0] != "mysqld" {
+		t.Errorf("command normalization = %+v", cmd.Command)
+	}
+	if len(cmd.Files) != 1 || cmd.Files["/a"] != "/b" {
+		t.Errorf("files normalization = %+v", cmd.Files)
+	}
+}
+
+func TestValidateDynamicVerifyServices(t *testing.T) {
+	valid := NormalizeDynamicVerifyConfig(&DynamicVerifyConfig{
+		Enabled:     true,
+		MaxFindings: 5,
+		Image:       "img:1",
+		App:         &DynamicVerifyApp{Jar: "/tmp/a.jar", Port: 8788},
+		Services:    []DynamicVerifyService{{Name: "mysql-svc", Image: "mysql:5.7", ReadyPort: 3306}},
+	})
+	if err := validateDynamicVerifyConfig(valid); err != nil {
+		t.Fatalf("valid services rejected: %v", err)
+	}
+
+	dup := NormalizeDynamicVerifyConfig(&DynamicVerifyConfig{
+		Enabled:     true,
+		MaxFindings: 5,
+		Image:       "img:1",
+		App:         &DynamicVerifyApp{Jar: "/tmp/a.jar", Port: 8788},
+		Services: []DynamicVerifyService{
+			{Name: "svc", Image: "img:2"},
+			{Name: "svc", Image: "img:3"},
+		},
+	})
+	if err := validateDynamicVerifyConfig(dup); err == nil || !strings.Contains(err.Error(), "重复") {
+		t.Errorf("duplicate names: err = %v", err)
+	}
+
+	badPort := NormalizeDynamicVerifyConfig(&DynamicVerifyConfig{
+		Enabled:     true,
+		MaxFindings: 5,
+		Image:       "img:1",
+		App:         &DynamicVerifyApp{Jar: "/tmp/a.jar", Port: 8788},
+		Services:    []DynamicVerifyService{{Name: "svc", Image: "img:2", ReadyPort: 70000}},
+	})
+	if err := validateDynamicVerifyConfig(badPort); err == nil || !strings.Contains(err.Error(), "ready_port") {
+		t.Errorf("bad ready_port: err = %v", err)
+	}
+}

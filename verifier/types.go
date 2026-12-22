@@ -29,23 +29,52 @@ const ErrToken = "unauthorized"
 // Plan is a single verification run, produced by the ARTEX orchestrator and
 // executed by the daemon.
 type Plan struct {
-	ProtocolVersion int        `json:"protocol_version"`
-	RunID           string     `json:"run_id"`     // server-generated, echoed in evidence
-	FindingID       int64      `json:"finding_id"` // provenance
-	TaskID          int64      `json:"task_id"`    // provenance
-	CWE             string     `json:"cwe"`        // e.g. "CWE-78"
-	Image           ImageRef   `json:"image"`      // must be allowlisted by digest
-	App             AppSpec    `json:"app"`        // how to run the target application
-	Entry           EntrySpec  `json:"entry"`      // how to build the replay requests
-	Payloads        []Payload  `json:"payloads"`   // variants, 1..8
-	Probe           ProbeSpec  `json:"probe"`      // agent injection
-	Egress          EgressSpec `json:"egress"`     // outbound isolation
-	Budget          Budget     `json:"budget"`
+	ProtocolVersion int           `json:"protocol_version"`
+	RunID           string        `json:"run_id"`             // server-generated, echoed in evidence
+	FindingID       int64         `json:"finding_id"`         // provenance
+	TaskID          int64         `json:"task_id"`            // provenance
+	CWE             string        `json:"cwe"`                // e.g. "CWE-78"
+	Image           ImageRef      `json:"image"`              // must be allowlisted by digest
+	App             AppSpec       `json:"app"`                // how to run the target application
+	Services        []ServiceSpec `json:"services,omitempty"` // dependency containers on the same bridge
+	Entry           EntrySpec     `json:"entry"`              // how to build the replay requests
+	Payloads        []Payload     `json:"payloads"`           // variants, 1..8
+	Probe           ProbeSpec     `json:"probe"`              // agent injection
+	Egress          EgressSpec    `json:"egress"`             // outbound isolation
+	Budget          Budget        `json:"budget"`
 	// Token is the per-run marker embedded in payload values. The daemon
 	// marks ProbeTrace.HasToken when a recorded sink param contains it.
 	Token  string    `json:"token"`
 	Source SourceRef `json:"source"`          // where the target app code comes from
 	Notes  []string  `json:"notes,omitempty"` // human-readable provenance
+}
+
+// ServiceSpec is a dependency container started on the same bridge network
+// as the app (e.g. MySQL for SQL-injection verification). Containers on the
+// same bridge reach each other by docker DNS name; bridge-local traffic is
+// ACCEPTed by the isolation rules, external egress stays denied.
+type ServiceSpec struct {
+	// Name is the docker DNS name other containers use to reach this service.
+	Name string `json:"name"`
+	// Image is pinned like Plan.Image (allowlist + --pull=never).
+	Image ImageRef `json:"image"`
+	// Command overrides the image entrypoint/command (argv-only).
+	Command []string `json:"command,omitempty"`
+	// Env merged over the image default.
+	Env map[string]string `json:"env,omitempty"`
+	// Files maps container paths to host paths of files to mount read-only
+	// (e.g. /docker-entrypoint-initdb.d/init.sql for MySQL seeding).
+	Files map[string]string `json:"files,omitempty"`
+	// Ready is the TCP readiness probe: the daemon waits for the service
+	// to accept connections on Port inside the container before starting
+	// the app. TimeoutNS bounds the wait.
+	Ready ServiceReady `json:"ready,omitempty"`
+}
+
+// ServiceReady is the TCP readiness contract for a sidecar service.
+type ServiceReady struct {
+	Port      int           `json:"port"`                 // TCP port to dial inside the service container
+	TimeoutNS time.Duration `json:"timeout_ns,omitempty"` // how long to wait (default 120s)
 }
 
 // ImageRef pins an image by digest. The daemon refuses to pull: the image

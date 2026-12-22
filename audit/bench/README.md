@@ -60,3 +60,15 @@ ARTEX_BENCH_REPORT=.../report.json ARTEX_BENCH_DATASET=java-sec-code \
 - 判定某一期望点是否需要精确 sink 行：含 `sites` 的期望点要求报告 finding 的
   `sink.line` 命中其一（其余期望点仅要求同文件同 CWE）。
 
+## IAST 动态验证口径（M1）
+
+- bench 评分仍以**静态判定**为准：`LoadReportFindings` 只读报告 finding 的
+  `cwe + path`（含 `sites` 时再加 `sink.line`），不消费 `dynamic_verification` 章节，
+  因此 IAST 结论**不并入 bench 的 P/R**——静态与动态两套证据保持独立可比。
+- IAST 结论的权威记录：`finding_dynamic_validations` 表（原始 trace/响应/verdict）+ 报告
+  JSON `dynamic_verification` 章节（每任务最新 100 条）+ finding `code_evidence.dynamic_validations`
+  回链（最新 8 个验证记录 id）。四态含义见 2026-12-21 IAST M0 立项 §6。
+- 示例（2026-12-22 真实应用 E2E，task 118 / java-sec-code）：CWE-89 finding 290
+  （`SQLI.java:67`）静态 confirmed 0.95 → 动态验证 validation 24/25 confirmed
+  （sink 命中 token 且响应差异 20B→36B）；报告 `dynamic_verification` 共 16 条四态记录。
+

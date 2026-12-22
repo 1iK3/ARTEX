@@ -33,6 +33,9 @@ import org.objectweb.asm.Type;
  *   <li>java.net.URL.openConnection — SSRF (CWE-918)</li>
  *   <li>javax.naming.InitialContext.lookup — JNDI (CWE-502)</li>
  *   <li>java.beans.XMLDecoder ctor — unsafe deserialization (CWE-502)</li>
+ *   <li>Connector/J 8.0.x / 5.1.x Statement/PreparedStatement.execute* and setXxx,
+ *       Connection.prepareStatement — SQL injection (CWE-89); the JDBC
+ *       interfaces cannot be instrumented, only their driver implementations</li>
  * </ul>
  *
  * <p>Native sinks (e.g. {@code UNIXProcess.forkAndExec}) cannot be instrumented
@@ -65,6 +68,44 @@ public final class Agent implements ClassFileTransformer {
         addSink("java/net/URL", "openConnection", "URL.openConnection");
         addSink("javax/naming/InitialContext", "lookup", "InitialContext.lookup");
         addSink("java/beans/XMLDecoder", "<init>", "XMLDecoder.open");
+        // JDBC (CWE-89): the driver implementation classes load lazily on the
+        // first query, so the transformer (canRetransform=true) instruments
+        // them on load. Only implementation classes are transformable —
+        // java.sql.Statement/PreparedStatement are interfaces. Both the
+        // Connector/J 8.x (com.mysql.cj.jdbc) and 5.1.x (com.mysql.jdbc)
+        // families are registered; unknown classes simply match nothing.
+        // prepareStatement(String) carries the SQL text for dynamic SQL;
+        // setXxx(int, String) carries the bound value for parameterised
+        // statements (token hit on either is evidence).
+        addSink("com/mysql/cj/jdbc/ConnectionImpl", "prepareStatement", "Connection.prepareStatement");
+        addSink("com/mysql/cj/jdbc/StatementImpl", "executeQuery", "Statement.executeQuery");
+        addSink("com/mysql/cj/jdbc/StatementImpl", "execute", "Statement.execute");
+        addSink("com/mysql/cj/jdbc/StatementImpl", "executeUpdate", "Statement.executeUpdate");
+        addSink("com/mysql/cj/jdbc/ClientPreparedStatement", "executeQuery", "PreparedStatement.executeQuery");
+        addSink("com/mysql/cj/jdbc/ClientPreparedStatement", "execute", "PreparedStatement.execute");
+        addSink("com/mysql/cj/jdbc/ClientPreparedStatement", "executeUpdate", "PreparedStatement.executeUpdate");
+        addSink("com/mysql/cj/jdbc/ServerPreparedStatement", "executeQuery", "PreparedStatement.executeQuery");
+        addSink("com/mysql/cj/jdbc/ServerPreparedStatement", "execute", "PreparedStatement.execute");
+        addSink("com/mysql/cj/jdbc/ServerPreparedStatement", "executeUpdate", "PreparedStatement.executeUpdate");
+        addSink("com/mysql/cj/jdbc/ClientPreparedStatement", "setString", "PreparedStatement.setString");
+        addSink("com/mysql/cj/jdbc/ClientPreparedStatement", "setObject", "PreparedStatement.setObject");
+        addSink("com/mysql/cj/jdbc/ClientPreparedStatement", "setInt", "PreparedStatement.setInt");
+        addSink("com/mysql/cj/jdbc/ClientPreparedStatement", "setBytes", "PreparedStatement.setBytes");
+        addSink("com/mysql/cj/jdbc/ServerPreparedStatement", "setString", "PreparedStatement.setString");
+        addSink("com/mysql/cj/jdbc/ServerPreparedStatement", "setObject", "PreparedStatement.setObject");
+        addSink("com/mysql/cj/jdbc/ServerPreparedStatement", "setInt", "PreparedStatement.setInt");
+        addSink("com/mysql/cj/jdbc/ServerPreparedStatement", "setBytes", "PreparedStatement.setBytes");
+        addSink("com/mysql/jdbc/ConnectionImpl", "prepareStatement", "Connection.prepareStatement");
+        addSink("com/mysql/jdbc/StatementImpl", "executeQuery", "Statement.executeQuery");
+        addSink("com/mysql/jdbc/StatementImpl", "execute", "Statement.execute");
+        addSink("com/mysql/jdbc/StatementImpl", "executeUpdate", "Statement.executeUpdate");
+        addSink("com/mysql/jdbc/PreparedStatement", "executeQuery", "PreparedStatement.executeQuery");
+        addSink("com/mysql/jdbc/PreparedStatement", "execute", "PreparedStatement.execute");
+        addSink("com/mysql/jdbc/PreparedStatement", "executeUpdate", "PreparedStatement.executeUpdate");
+        addSink("com/mysql/jdbc/PreparedStatement", "setString", "PreparedStatement.setString");
+        addSink("com/mysql/jdbc/PreparedStatement", "setObject", "PreparedStatement.setObject");
+        addSink("com/mysql/jdbc/PreparedStatement", "setInt", "PreparedStatement.setInt");
+        addSink("com/mysql/jdbc/PreparedStatement", "setBytes", "PreparedStatement.setBytes");
     }
 
     private static void addSink(String cls, String method, String label) {
@@ -145,8 +186,15 @@ public final class Agent implements ClassFileTransformer {
         }
         try {
             ClassReader reader = new ClassReader(classfileBuffer);
-            ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_FRAMES | ClassWriter.COMPUTE_MAXS);
-            reader.accept(new SinkClassVisitor(writer, methodSinks), ClassReader.SKIP_FRAMES);
+            // COMPUTE_MAXS only: frames are preserved verbatim (the entry
+            // instrumentation has net-zero stack effect, so original frames
+            // stay valid), and COMPUTE_FRAMES is avoided — it resolves frame
+            // types via getCommonSuperClass/Class.forName, which fails for
+            // app-loader classes (e.g. com.mysql.cj.jdbc.* inside a Spring
+            // Boot fat jar) invisible to the agent classloader, silently
+            // dropping the whole transformation.
+            ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+            reader.accept(new SinkClassVisitor(writer, methodSinks), 0);
             byte[] bytes = writer.toByteArray();
             dbg("transform ok " + className + " bytes=" + bytes.length);
             return bytes;

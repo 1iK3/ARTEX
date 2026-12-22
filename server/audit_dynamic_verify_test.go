@@ -70,6 +70,42 @@ func TestBuildVerificationPlanEntriesOverride(t *testing.T) {
 	}
 }
 
+// TestBuildVerificationPlanServices verifies M1 sidecar services are carried
+// into the daemon plan with the readiness contract intact.
+func TestBuildVerificationPlanServices(t *testing.T) {
+	cfg := `{"source_type":"local","local_path":"/workspaces/java-sec-code","depth":"quick","dynamic_verify":{"enabled":true,"languages":["java"],"max_findings":5,"budget":{"timeout_s":120,"memory_mb":2048,"cpus":2},"app":{"jar":"/tmp/java-sec-code.jar","port":8788},"services":[{"name":"mysql-svc","image":"mysql:5.7","env":{"MYSQL_ROOT_PASSWORD":"root","MYSQL_DATABASE":"java_sec_code"},"files":{"/docker-entrypoint-initdb.d/seed.sql":"/tmp/seed.sql"},"ready_port":3306}]}}`
+	taskID := int64(9)
+	plan, dv, err := buildVerificationPlan(taskID, dynvFinding(taskID, "CWE-89", "SQLI.java", "candidate"), json.RawMessage(cfg))
+	if err != nil {
+		t.Fatalf("buildVerificationPlan: %v", err)
+	}
+	if len(plan.Services) != 1 {
+		t.Fatalf("services = %+v, want 1", plan.Services)
+	}
+	svc := plan.Services[0]
+	if svc.Name != "mysql-svc" || svc.Image.Name != "mysql:5.7" {
+		t.Errorf("service = %+v", svc)
+	}
+	if svc.Ready.Port != 3306 || svc.Ready.TimeoutNS != 120*time.Second {
+		t.Errorf("ready = %+v, want port 3306 / 120s default", svc.Ready)
+	}
+	if svc.Env["MYSQL_ROOT_PASSWORD"] != "root" || svc.Files["/docker-entrypoint-initdb.d/seed.sql"] != "/tmp/seed.sql" {
+		t.Errorf("env/files = %+v / %+v", svc.Env, svc.Files)
+	}
+	if len(dv.Services) != 1 || dv.Services[0].Name != "mysql-svc" {
+		t.Errorf("normalized config services = %+v", dv.Services)
+	}
+	// no services: plan carries none, not an empty slice-ish surprise
+	noSvc := `{"source_type":"local","local_path":"/workspaces/app","depth":"quick","dynamic_verify":{"enabled":true,"languages":["java"],"app":{"jar":"/tmp/app.jar","port":8788}}}`
+	plan2, _, err := buildVerificationPlan(taskID, dynvFinding(taskID, "CWE-89", "SQLI.java", "candidate"), json.RawMessage(noSvc))
+	if err != nil {
+		t.Fatalf("plan2: %v", err)
+	}
+	if len(plan2.Services) != 0 {
+		t.Errorf("services without config = %+v", plan2.Services)
+	}
+}
+
 func TestBuildVerificationPlan(t *testing.T) {
 	taskID := int64(9)
 	finding := dynvFinding(taskID, "CWE-22", "ResourceController.java", "candidate")

@@ -70,18 +70,31 @@ func containerCreateStart(ctx context.Context, d dockerRunner, spec *containerSp
 // containerRunArgs builds the docker run argv for a sandboxed app container.
 // When spec.EntryPoint is set the image entrypoint is skipped entirely: the
 // app runs as a plain process (the kali runtime image's start script must not
-// run inside the verification sandbox).
+// run inside the verification sandbox). ReadOnly containers get a default
+// small /tmp tmpfs; extra tmpfs mounts (spec.Tmpfs) are appended verbatim.
+// Sidecar services (MySQL etc.) set ReadOnly=false and keep their own
+// entrypoint; they are trusted images on the isolated bridge.
 func containerRunArgs(spec *containerSpec) []string {
 	args := []string{"run", "-d", "--name", spec.Name, "--network", spec.Network,
 		"--pull=never",
 		"--memory", fmt.Sprintf("%dm", spec.MemoryMB),
 		"--cpus", fmt.Sprintf("%g", spec.CPUs),
-		"--read-only",
-		"--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
-		"--cap-drop=ALL",
-		"--user", spec.User,
-		"--security-opt", "no-new-privileges",
 	}
+	if spec.ReadOnly {
+		args = append(args, "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m")
+	}
+	for _, t := range spec.Tmpfs {
+		args = append(args, "--tmpfs", t)
+	}
+	if spec.User != "" {
+		args = append(args, "--user", spec.User)
+	}
+	if spec.CapDropAll {
+		args = append(args, "--cap-drop=ALL")
+	}
+	args = append(args,
+		"--security-opt", "no-new-privileges",
+	)
 	if spec.EntryPoint != "" {
 		args = append(args, "--entrypoint", spec.EntryPoint)
 	}
