@@ -379,11 +379,14 @@ func TestValidateDynamicVerifyServices(t *testing.T) {
 		Enabled:     true,
 		MaxFindings: 5,
 		Image:       "img:1",
-		App:         &DynamicVerifyApp{Jar: "/tmp/a.jar", Port: 8788},
+		App:         &DynamicVerifyApp{Jar: "/tmp/a.jar", Port: 8788, SinksTsv: "  /opt/verifier/verifier-sinks.tsv  "},
 		Services:    []DynamicVerifyService{{Name: "mysql-svc", Image: "mysql:5.7", ReadyPort: 3306}},
 	})
 	if err := validateDynamicVerifyConfig(valid); err != nil {
 		t.Fatalf("valid services rejected: %v", err)
+	}
+	if valid.App == nil || valid.App.SinksTsv != "/opt/verifier/verifier-sinks.tsv" {
+		t.Errorf("sinks manifest normalization = %+v", valid.App)
 	}
 
 	dup := NormalizeDynamicVerifyConfig(&DynamicVerifyConfig{

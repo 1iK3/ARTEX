@@ -197,6 +197,9 @@ func TestBuildVerificationPlan(t *testing.T) {
 	if plan.Probe.AgentPathInContainer != "/opt/verifier-agent.jar" {
 		t.Errorf("agent container path = %q", plan.Probe.AgentPathInContainer)
 	}
+	if plan.Probe.SinksTsvPathOnHost != "" {
+		t.Errorf("sinks manifest should be unset by default, got %q", plan.Probe.SinksTsvPathOnHost)
+	}
 	if plan.Egress.SinkPort != 9394 {
 		t.Errorf("egress sink port = %d", plan.Egress.SinkPort)
 	}

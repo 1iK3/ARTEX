@@ -243,7 +243,10 @@ func TestContainerRunArgsEntrypoint(t *testing.T) {
 
 // TestProbeMountsBootJar verifies the bootstrap helper jar is mounted next to
 // the agent jar inside the container (the agent resolves verifier-boot.jar as
-// a sibling; without it instrumented java.base calls fail at runtime).
+// a sibling; without it instrumented java.base calls fail at runtime). It also
+// guards the sink-manifest mount: the TSV must NOT be embedded in the jar
+// (JDK8 launchers abort -javaagent on jars with a large extra entry), so the
+// daemon mounts it and points the agent at it via -Dartex.sinks.tsv.
 func TestProbeMountsBootJar(t *testing.T) {
 	mounts := probeMounts(verifier.ProbeSpec{
 		AgentPathOnHost:      "/tmp/verifier-agent.jar",
@@ -263,6 +266,30 @@ func TestProbeMountsBootJar(t *testing.T) {
 	only := probeMounts(verifier.ProbeSpec{AgentPathOnHost: "/a.jar", AgentPathInContainer: "/opt/a.jar"})
 	if len(only) != 1 {
 		t.Fatalf("mounts without boot jar = %v", only)
+	}
+}
+
+// TestProbeSinksTsvMount verifies the rule-derived sink manifest is mounted
+// read-only and referenced from JAVA_TOOL_OPTIONS (never embedded in the jar).
+func TestProbeSinksTsvMount(t *testing.T) {
+	p := verifier.ProbeSpec{
+		AgentPathOnHost:      "/tmp/verifier-agent.jar",
+		AgentPathInContainer: "/opt/verifier-agent.jar",
+		SinksTsvPathOnHost:   "/tmp/verifier-sinks.tsv",
+	}
+	mounts := probeMounts(p)
+	if len(mounts) != 2 {
+		t.Fatalf("mounts = %v, want 2", mounts)
+	}
+	if mounts[1] != "/tmp/verifier-sinks.tsv:/opt/verifier-sinks.tsv:ro" {
+		t.Fatalf("sinks mount = %q", mounts[1])
+	}
+	if got, want := probeJavaOpts(p), "-javaagent:/opt/verifier-agent.jar= -Dartex.sinks.tsv=/opt/verifier-sinks.tsv"; got != want {
+		t.Fatalf("java opts = %q, want %q", got, want)
+	}
+	// Without a manifest the opts carry only the agent jar (bootstrap table).
+	if got, want := probeJavaOpts(verifier.ProbeSpec{AgentPathInContainer: "/opt/verifier-agent.jar"}), "-javaagent:/opt/verifier-agent.jar="; got != want {
+		t.Fatalf("java opts without manifest = %q, want %q", got, want)
 	}
 }
 

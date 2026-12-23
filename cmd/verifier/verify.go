@@ -40,7 +40,10 @@ type containerSpec struct {
 
 // probeMounts returns the read-only mounts for the agent jar plus its
 // bootstrap helper. The agent resolves verifier-boot.jar next to its own jar,
-// so the helper is mounted in the same container directory.
+// so the helper is mounted in the same container directory. The rule-derived
+// sink manifest (verifier-sinks.tsv) is mounted the same way and the agent is
+// pointed at it via -Dartex.sinks.tsv (JDK8 launchers abort -javaagent when
+// the jar embeds a large extra entry).
 func probeMounts(p verifier.ProbeSpec) []string {
 	mounts := []string{p.AgentPathOnHost + ":" + p.AgentPathInContainer + ":ro"}
 	if p.AgentBootPathOnHost != "" {
@@ -49,7 +52,28 @@ func probeMounts(p verifier.ProbeSpec) []string {
 		bootInContainer := path.Join(path.Dir(p.AgentPathInContainer), "verifier-boot.jar")
 		mounts = append(mounts, p.AgentBootPathOnHost+":"+bootInContainer+":ro")
 	}
+	if p.SinksTsvPathOnHost != "" {
+		ctr := p.SinksTsvPathInContainer
+		if ctr == "" {
+			ctr = "/opt/verifier-sinks.tsv"
+		}
+		mounts = append(mounts, p.SinksTsvPathOnHost+":"+ctr+":ro")
+	}
 	return mounts
+}
+
+// probeJavaOpts returns JAVA_TOOL_OPTIONS for the app container: the agent jar
+// plus any pointer the agent needs to find its sink manifest.
+func probeJavaOpts(p verifier.ProbeSpec) string {
+	opts := "-javaagent:" + p.AgentPathInContainer + "=" + p.Opts
+	if p.SinksTsvPathOnHost != "" {
+		ctr := p.SinksTsvPathInContainer
+		if ctr == "" {
+			ctr = "/opt/verifier-sinks.tsv"
+		}
+		opts += " -Dartex.sinks.tsv=" + ctr
+	}
+	return opts
 }
 
 // appFileMounts converts AppSpec.Files (container path -> host path) into
@@ -182,7 +206,7 @@ func runVerification(ctx context.Context, d dockerRunner, cfg Config, p *verifie
 	mountsRO := probeMounts(p.Probe)
 	mountsRO = append(mountsRO, appFileMounts(p.App.Files)...)
 	env := map[string]string{
-		"JAVA_TOOL_OPTIONS":   "-javaagent:" + p.Probe.AgentPathInContainer + "=" + p.Probe.Opts,
+		"JAVA_TOOL_OPTIONS":   probeJavaOpts(p.Probe),
 		"VERIFIER_TRACE_FILE": "/verifier-out/traces.jsonl",
 	}
 	for k, v := range p.App.Env {

@@ -144,6 +144,14 @@ type ProbeSpec struct {
 	// agent resolves it next to its own jar, so the daemon mounts it at
 	// <dir(AgentPathInContainer)>/verifier-boot.jar.
 	AgentBootPathOnHost string `json:"agent_boot_path_on_host,omitempty"`
+	// SinksTsvPathOnHost is the rule-derived sink manifest (verifier-sinks.tsv).
+	// It is NOT embedded in the agent jar (JDK8 launchers abort -javaagent when
+	// the jar carries a large extra entry); the daemon mounts it read-only and
+	// points the agent at it via -Dartex.sinks.tsv.
+	SinksTsvPathOnHost string `json:"sinks_tsv_path_on_host,omitempty"`
+	// SinksTsvPathInContainer is where the manifest is mounted
+	// (default /opt/verifier-sinks.tsv).
+	SinksTsvPathInContainer string `json:"sinks_tsv_path_in_container,omitempty"`
 	// Opts are appended after the jar path, e.g. "token_header=X-Verifier-Token".
 	Opts string `json:"opts,omitempty"`
 }

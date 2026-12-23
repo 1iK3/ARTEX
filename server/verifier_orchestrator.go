@@ -216,6 +216,7 @@ func buildVerificationPlan(taskID int64, finding *db.DBFinding, auditConfig json
 			AgentPathOnHost:      dv.App.AgentJar,
 			AgentPathInContainer: "/opt/verifier-agent.jar",
 			AgentBootPathOnHost:  dv.App.AgentBootJar,
+			SinksTsvPathOnHost:   dv.App.SinksTsv,
 		},
 		Egress: verifier.EgressSpec{Mode: "none", SinkPort: verifierEgressSinkPort},
 		Budget: *budget,

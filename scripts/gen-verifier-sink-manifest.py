@@ -55,6 +55,31 @@ HOT_NOISE = {
     ("java/io/File", "<init>"),
 }
 
+# JDK core (rt.jar) packages: the agent's hand-written bootstrap table already
+# covers the JDK sinks worth probing (Runtime.exec, ProcessBuilder.start,
+# FileInputStream/OutputStream/Reader/Writer, URL.openConnection,
+# InitialContext.lookup, XMLDecoder, ObjectInputStream, DriverManager, Files,
+# Paths, javax.servlet.http.Cookie, ...). Transforming rt.jar classes at
+# class-load time is fragile on JDK8 (observed: `java.lang.instrument
+# ASSERTION FAILED: transform method call failed` + `Could not initialize
+# class java.util.HashSet` when Spring Boot's locale-provider cascade loads
+# HashSet while our transformer runs — Temurin 8u504). The manifest therefore
+# covers app/third-party classes only (com.mysql.*, com.alibaba.*, ...), which
+# is exactly where per-project coverage without case-by-case code lives.
+JDK_CORE_PREFIXES = (
+    "java/",
+    "javax/",
+    "sun/",
+    "jdk/",
+    "com/sun/",
+    "com/ibm/",
+    "org/w3c/",
+    "org/xml/",
+    "org/ietf/",
+    "org/omg/",
+    "org/jcp/",
+)
+
 # symbol shape: class(.class)*.method[(params...)]  — params are stripped.
 # method may be a plain name or a constructor ("<init>", e.g. java.io.File.<init>).
 SYMBOL_RE = re.compile(r"^([A-Za-z_$][\w$]*(\.[A-Za-z_$][\w$]*)+)\.(<init>|[A-Za-z_$][\w$]*)(\(.*\))?$")
@@ -101,6 +126,7 @@ def main():
     kept = []
     dropped_iface = 0
     dropped_noise = 0
+    dropped_jdk = 0
     seen = set()
     for cls, method, cwe in parsed:
         key = (cls, method)
@@ -108,6 +134,9 @@ def main():
             continue
         if cls.startswith(INTERFACE_PREFIXES) and cls not in KEEP_CLASSES:
             dropped_iface += 1
+            continue
+        if cls.startswith(JDK_CORE_PREFIXES) and cls not in KEEP_CLASSES:
+            dropped_jdk += 1
             continue
         if key in HOT_NOISE:
             dropped_noise += 1
@@ -127,6 +156,7 @@ def main():
     print("registry java sink rules           : %d" % total)
     print("parseable class.method             : %d" % len(parsed))
     print("  dropped interface-only packages  : %d" % dropped_iface)
+    print("  dropped JDK core (hand-written)  : %d" % dropped_jdk)
     print("  dropped hot-noise sinks          : %d" % dropped_noise)
     print("manifest entries written           : %d -> %s" % (len(kept), args.out))
     print("per-CWE coverage:")

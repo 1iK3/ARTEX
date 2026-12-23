@@ -165,6 +165,12 @@ type DynamicVerifyApp struct {
 	// daemon host; default: sibling of AgentJar. The agent resolves it next
 	// to its own jar inside the container, so both must be deployed together.
 	AgentBootJar string `json:"agent_boot_jar,omitempty"`
+	// SinksTsv is the rule-derived sink manifest (verifier-sinks.tsv) on the
+	// daemon host. It is deliberately NOT embedded in the agent jar (JDK8
+	// launchers abort -javaagent on jars carrying a large extra entry); the
+	// daemon mounts it read-only and points the agent at it via -Dartex.sinks.tsv.
+	// Empty = the agent uses only its bootstrap sink table.
+	SinksTsv string `json:"sinks_tsv,omitempty"`
 	// Command overrides the container command (default: java -jar <jar> <port>).
 	// Real applications need runtime-specific flags, e.g. a JDK8 path or
 	// --spring.config.location; argv-only, never a shell string.
@@ -345,6 +351,7 @@ func NormalizeDynamicVerifyConfig(cfg *DynamicVerifyConfig) *DynamicVerifyConfig
 		app.Jar = strings.TrimSpace(app.Jar)
 		app.AgentJar = strings.TrimSpace(app.AgentJar)
 		app.AgentBootJar = strings.TrimSpace(app.AgentBootJar)
+		app.SinksTsv = strings.TrimSpace(app.SinksTsv)
 		if app.Port == 0 {
 			app.Port = DefaultDynamicVerifyAppPort
 		}
