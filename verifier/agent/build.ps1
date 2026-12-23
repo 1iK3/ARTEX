@@ -33,6 +33,15 @@ Push-Location (Join-Path $build 'classes')
 & jar xf (Join-Path $lib 'asm-9.7.1.jar')
 Pop-Location
 
+# 2b. embed the rule-derived sink manifest at the jar root so the agent can
+# load /verifier-sinks.tsv at premain (scripts/gen-verifier-sink-manifest.py).
+$sinksTsv = Join-Path $src 'verifier-sinks.tsv'
+if (Test-Path $sinksTsv) {
+    Copy-Item $sinksTsv (Join-Path $build 'classes\verifier-sinks.tsv') -Force
+} else {
+    Write-Output 'WARN: verifier-sinks.tsv missing; agent uses bootstrap sink table only'
+}
+
 # 3. manifest + agent jar
 $manifest = Join-Path $build 'MANIFEST.MF'
 @'
