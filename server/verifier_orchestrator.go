@@ -461,9 +461,12 @@ func (s *Server) refreshAuditReportAfterDynamicVerify(taskID int64) {
 		return
 	}
 	session, err := s.auditSessionForTask(t)
-	if err != nil || session == nil || !auditReportReady(session) {
+	if err != nil || session == nil {
 		return
 	}
+	// A terminal session that never persisted a report (e.g. the audit failed
+	// mid-round) still gets one built here: partial findings plus the
+	// dynamic_verification chapter are more useful than no report at all.
 	phases, err := s.m.pg.ListAuditPhases(session.ID, session.Round)
 	if err != nil {
 		s.logf("dynamic-verify: refresh report: phases: %v", err)
@@ -475,7 +478,7 @@ func (s *Server) refreshAuditReportAfterDynamicVerify(taskID int64) {
 		return
 	}
 	gates, err := auditGatesFromSession(session)
-	if err != nil || len(gates) == 0 {
+	if err != nil {
 		s.logf("dynamic-verify: refresh report: gates: %v", err)
 		return
 	}

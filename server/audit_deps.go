@@ -1113,8 +1113,14 @@ func auditPlanFromSession(session *db.AuditSession) audit.Plan {
 // auditReportReady reports whether a generated report is available to serve.
 // The audit session becomes done/done_with_gaps only after the report has been
 // persisted, so this is the completion contract shared by the API and readiness.
+// A failed session may still carry a persisted report (persistAuditCompletion
+// writes partial findings + the dynamic_verification chapter before failing),
+// and serving it is strictly more useful than hiding it.
 func auditReportReady(session *db.AuditSession) bool {
-	if session == nil || !db.AuditStatusTerminal(session.Status) {
+	if session == nil {
+		return false
+	}
+	if !db.AuditStatusTerminal(session.Status) && session.Status != db.AuditStatusFailed {
 		return false
 	}
 	return strings.TrimSpace(session.ReportMD) != ""
