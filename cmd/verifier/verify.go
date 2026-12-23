@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -476,6 +477,11 @@ func describeRequest(e verifier.EntrySpec, pl *verifier.Payload) string {
 }
 
 // readTraceFile parses the agent's JSONL trace output, bounded.
+//
+// The cap must not truncate the evidence: the probe records startup noise
+// first and the replay-time sink traces LAST, so when the file exceeds the
+// limit the reader keeps the TAIL (the evidence window), skipping the
+// leading partial line rather than the trailing lines.
 func readTraceFile(path string, maxKB int64) ([]verifier.ProbeTrace, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -486,9 +492,30 @@ func readTraceFile(path string, maxKB int64) ([]verifier.ProbeTrace, error) {
 	if maxKB > 0 {
 		limit = maxKB * 1024
 	}
-	rd := io.LimitReader(f, limit)
+	start := int64(0)
+	if st, err := f.Stat(); err == nil && st.Size() > limit {
+		// keep the tail; skip forward to the first newline at/after the cut
+		start = st.Size() - limit
+		if _, err := f.Seek(start, io.SeekStart); err == nil {
+			br := bufio.NewReader(f)
+			if line, err := br.ReadString('\n'); err == nil {
+				start += int64(len(line))
+				if _, err := f.Seek(start, io.SeekStart); err != nil {
+					return nil, err
+				}
+			} else if err == io.EOF {
+				start = 0
+				if _, err := f.Seek(0, io.SeekStart); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	if _, err := f.Seek(start, io.SeekStart); err != nil {
+		return nil, err
+	}
 	var traces []verifier.ProbeTrace
-	dec := json.NewDecoder(rd)
+	dec := json.NewDecoder(f)
 	for {
 		var t verifier.ProbeTrace
 		if err := dec.Decode(&t); err != nil {

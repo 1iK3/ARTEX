@@ -39,7 +39,7 @@ const (
 	verifierDefaultURL           = "http://127.0.0.1:9393"
 	verifierEgressSinkPort       = 9394
 	verifierRunTimeoutMargin     = 30 * time.Second
-	verifierMaxTraceKB           = 16384 // 16MB: a full app boot under the agent writes ~1.2MB of traces; 1MB truncation hid the replay-time sink traces (they sit at the end of the file) and turned real hits into not_reproduced
+	verifierMaxTraceKB           = 262144 // 256MB: heavy apps (OWASP Benchmark boot) write ~45MB of traces; the evidence-bearing replay traces sit at the END of the file, so the cap must comfortably exceed the whole boot profile
 	verifierMaxReplays           = 16
 	verifierAppJarContainer      = "/app/testapp.jar"
 	verifierAppHealthPath        = "/health"

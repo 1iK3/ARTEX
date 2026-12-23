@@ -160,6 +160,38 @@ func TestReadTraceFileAndMarkToken(t *testing.T) {
 	}
 }
 
+// TestReadTraceFileKeepsTail verifies that when the trace file exceeds the
+// byte cap the reader keeps the TAIL of the file (replay-time evidence) and
+// drops the head (boot noise), instead of truncating the evidence.
+func TestReadTraceFileKeepsTail(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "traces.jsonl")
+	var sb strings.Builder
+	for i := 0; i < 4000; i++ {
+		fmt.Fprintf(&sb, `{"ts_ms":%d,"thread":"boot","sink":"noise","params":["x"],"language":"java"}`+"\n", i)
+	}
+	sb.WriteString(`{"ts_ms":9000,"thread":"t1","sink":"Files.newInputStream","params":["/app/testfiles/vt-TOK123.conf","READ"],"language":"java"}` + "\n")
+	if err := os.WriteFile(path, []byte(sb.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// 1KB cap: file (~265KB) far exceeds it — the token trace must survive.
+	traces, err := readTraceFile(path, 1)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if len(traces) == 0 {
+		t.Fatalf("tail read returned nothing")
+	}
+	last := traces[len(traces)-1]
+	if last.Sink != "Files.newInputStream" || !strings.Contains(last.Params[0], "TOK123") {
+		t.Fatalf("evidence trace lost by cap truncation; last=%+v len=%d", last, len(traces))
+	}
+	markHasToken(traces, "TOK123")
+	if !traces[len(traces)-1].HasToken {
+		t.Fatalf("token not marked on kept tail trace")
+	}
+}
+
 func TestCommandHashStableAndSensitive(t *testing.T) {
 	p1 := validPlan()
 	p2 := validPlan()

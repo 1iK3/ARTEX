@@ -22,7 +22,9 @@ import java.util.List;
  */
 public final class VerifierProbe {
 
-    private static final int MAX_TRACES = 10000;
+    // 50k: large apps (OWASP Benchmark boot noise ~10-15k) must still leave
+    // room for replay-time sink traces after boot.
+    private static final int MAX_TRACES = 50000;
     private static final int MAX_PARAM_LEN = 2048;
     private static int traceCount = 0;
     private static Path traceFile;

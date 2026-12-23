@@ -81,7 +81,9 @@ func containerRunArgs(spec *containerSpec) []string {
 		"--cpus", fmt.Sprintf("%g", spec.CPUs),
 	}
 	if spec.ReadOnly {
-		args = append(args, "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m")
+		// 512m: WAR/webapp unpack (Jetty WebInfConfiguration, Tomcat work) and
+		// HSQLDB file databases routinely exceed the old 64m default.
+		args = append(args, "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=512m")
 	}
 	for _, t := range spec.Tmpfs {
 		args = append(args, "--tmpfs", t)
