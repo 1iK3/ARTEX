@@ -145,6 +145,21 @@ public final class Agent implements ClassFileTransformer {
         addSink("org/mariadb/jdbc/MariaDbServerPreparedStatement", "executeQuery", "PreparedStatement.executeQuery");
         addSink("org/mariadb/jdbc/MariaDbServerPreparedStatement", "execute", "PreparedStatement.execute");
         addSink("org/mariadb/jdbc/MariaDbServerPreparedStatement", "executeUpdate", "PreparedStatement.executeUpdate");
+        // M8-2 response-writer sinks: tainted content written into the HTTP
+        // response (XSS echo, path echo, ...). PrintWriter is concrete and
+        // bootstrap-loaded, BUT containers wrap it: Jetty 9.4 getWriter()
+        // returns org/eclipse/jetty/server/ResponseWriter (extends
+        // PrintWriter, overrides print/println/write/append), so the servlet's
+        // calls dispatch to the OVERRIDE and never reach the instrumented
+        // base. transform() therefore walks the superclass/interfaces chain
+        // (sinkMethodsFor) and instruments overriding methods with the
+        // ancestor's label. NOTE: byte responses via ServletOutputStream.write
+        // are NOT covered — the abstract javax/servlet/ServletOutputStream is
+        // never loaded as itself and concrete subtypes differ per container.
+        addSink("java/io/PrintWriter", "print", "PrintWriter.print");
+        addSink("java/io/PrintWriter", "println", "PrintWriter.println");
+        addSink("java/io/PrintWriter", "write", "PrintWriter.write");
+        addSink("java/io/PrintWriter", "append", "PrintWriter.append");
     }
 
     private static void addSink(String cls, String method, String label) {
@@ -154,6 +169,53 @@ public final class Agent implements ClassFileTransformer {
             SINKS.put(cls, m);
         }
         m.put(method, label);
+    }
+
+    /** className -> direct superclass internal name, recorded at transform time. */
+    private static final java.util.concurrent.ConcurrentHashMap<String, String> superNames =
+            new java.util.concurrent.ConcurrentHashMap<String, String>();
+
+    /** className -> implemented interface internal names, recorded at transform time. */
+    private static final java.util.concurrent.ConcurrentHashMap<String, String[]> ifaceNames =
+            new java.util.concurrent.ConcurrentHashMap<String, String[]>();
+
+    /**
+     * Returns the sink method table that applies to {@code className}: the
+     * class's own table if present, otherwise the first table found walking
+     * the recorded superclass/interface chain. Containers override sink
+     * methods in subclasses (Jetty {@code ResponseWriter.println} overrides
+     * {@code java.io.PrintWriter.println}); the overriding method is the real
+     * call target and must be instrumented with the ancestor's label.
+     */
+    private static Map<String, String> sinkMethodsFor(String className) {
+        Map<String, String> direct = SINKS.get(className);
+        if (direct != null) {
+            return direct;
+        }
+        java.util.ArrayDeque<String> queue = new java.util.ArrayDeque<String>();
+        java.util.HashSet<String> seen = new java.util.HashSet<String>();
+        queue.add(className);
+        while (!queue.isEmpty()) {
+            String cur = queue.poll();
+            if (!seen.add(cur)) {
+                continue;
+            }
+            direct = SINKS.get(cur);
+            if (direct != null) {
+                return direct;
+            }
+            String sup = superNames.get(cur);
+            if (sup != null) {
+                queue.add(sup);
+            }
+            String[] ifs = ifaceNames.get(cur);
+            if (ifs != null) {
+                for (String in : ifs) {
+                    queue.add(in);
+                }
+            }
+        }
+        return null;
     }
 
     /**
@@ -254,7 +316,7 @@ public final class Agent implements ClassFileTransformer {
                     continue;
                 }
                 String n0 = c.getName().replace('.', '/');
-                if (SINKS.containsKey(n0)) {
+                if (sinkMethodsFor(n0) != null) {
                     dbg.append("loaded sink class: ").append(n0)
                             .append(" modifiable=").append(inst.isModifiableClass(c)).append('\n');
                     if (inst.isModifiableClass(c)) {
@@ -281,12 +343,28 @@ public final class Agent implements ClassFileTransformer {
         if (className == null) {
             return null;
         }
-        Map<String, String> methodSinks = SINKS.get(className);
-        if (methodSinks == null) {
-            return null;
-        }
         try {
             ClassReader reader = new ClassReader(classfileBuffer);
+            // Seed the hierarchy from THIS classfile BEFORE the walk: a sink
+            // subclass is typically loaded lazily (Jetty ResponseWriter loads
+            // on the first request), so its first transform is the only chance
+            // to discover its ancestors. Recording after the walk (as before)
+            // returned null for first loads and the override was never
+            // instrumented.
+            if (SINKS.get(className) == null) {
+                String sup = reader.getSuperName();
+                if (sup != null) {
+                    superNames.putIfAbsent(className, sup);
+                }
+                String[] ifs = reader.getInterfaces();
+                if (ifs != null && ifs.length > 0) {
+                    ifaceNames.putIfAbsent(className, ifs);
+                }
+            }
+            Map<String, String> methodSinks = sinkMethodsFor(className);
+            if (methodSinks == null) {
+                return null;
+            }
             // COMPUTE_MAXS only: frames are preserved verbatim (the entry
             // instrumentation has net-zero stack effect, so original frames
             // stay valid), and COMPUTE_FRAMES is avoided — it resolves frame

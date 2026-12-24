@@ -252,6 +252,15 @@ func runVerification(ctx context.Context, d dockerRunner, cfg Config, p *verifie
 		return blocked(ctx, d, res, fmt.Sprintf("health: %v", err))
 	}
 
+	// M8: settle. Boot-time instrumentation noise (fat war/spring boot deploy
+	// can emit 40-60k traces) must finish BEFORE replaying, otherwise the
+	// replay-time sink traces either hit the agent trace cap or are cut off
+	// when the daemon reads the file. Wait until the trace file stops
+	// growing; a missing file (probe disabled) settles immediately.
+	if err := waitTraceSettle(readyCtx, tracePath, 2*time.Second); err != nil {
+		return blocked(ctx, d, res, fmt.Sprintf("trace settle: %v", err))
+	}
+
 	// Replay: baseline then variants. The baseline carries the first (benign)
 	// template value WITHOUT a payload id so the app's normal behaviour is
 	// observed — a bare entry request would 500 for query-parameter apps
@@ -367,6 +376,32 @@ func waitHealth(ctx context.Context, base, path string) error {
 		case <-ctx.Done():
 			return fmt.Errorf("app not ready at %s%s: %w", base, path, ctx.Err())
 		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
+// waitTraceSettle polls the trace file size until two consecutive polls see
+// no growth, meaning boot-time noise has settled and replay-time traces will
+// be captured. A missing or unreadable file counts as size 0 (probe
+// disabled) and settles on the first equal pair. Bounded by ctx.
+func waitTraceSettle(ctx context.Context, tracePath string, poll time.Duration) error {
+	if poll <= 0 {
+		poll = 2 * time.Second
+	}
+	var prev int64 = -1
+	for {
+		var cur int64
+		if st, err := os.Stat(tracePath); err == nil {
+			cur = st.Size()
+		}
+		if prev >= 0 && cur == prev {
+			return nil
+		}
+		prev = cur
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("trace file did not settle: %w", ctx.Err())
+		case <-time.After(poll):
 		}
 	}
 }

@@ -11,7 +11,7 @@ import (
 const tokenMarker = "{{TOKEN}}"
 
 // SupportedCWEs is the MVP payload-template set (立项 §5 表).
-var SupportedCWEs = []string{"CWE-89", "CWE-78", "CWE-22", "CWE-918", "CWE-502", "CWE-79", "CWE-434", "CWE-1321"}
+var SupportedCWEs = []string{"CWE-89", "CWE-78", "CWE-22", "CWE-918", "CWE-502", "CWE-79", "CWE-434", "CWE-1321", "CWE-501"}
 
 // SupportedCWE reports whether payload templates exist for cwe.
 func SupportedCWE(cwe string) bool {
@@ -50,6 +50,16 @@ func multipartBody(filename, content string) string {
 // {{TOKEN}} markers, not yet substituted).
 func PayloadTemplates(cwe string) []Payload {
 	switch cwe {
+	case "CWE-501":
+		// Trust-boundary violation (M8): a client-controlled value is
+		// placed into a server-side trust context (e.g. cookie value used
+		// as a session attribute key). The first (benign) variant is the
+		// baseline the app runs regardless; the token variant proves the
+		// tainted value reached the sink (and is echoed back).
+		return []Payload{
+			{ID: "cwe501-benign", Value: "benchmark-trustbound", Notes: []string{"benign baseline; app stores and echoes it"}, Expect: "response-diff"},
+			{ID: "cwe501-tok", Value: "vt" + tokenMarker, Notes: []string{"taint token in the trust-boundary position"}, Expect: "sink"},
+		}
 	case "CWE-89":
 		return []Payload{
 			// cwe89-benign is FIRST because payloads[0] doubles as the

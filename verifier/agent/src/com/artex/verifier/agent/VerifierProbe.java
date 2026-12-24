@@ -22,10 +22,28 @@ import java.util.List;
  */
 public final class VerifierProbe {
 
-    // 50k: large apps (OWASP Benchmark boot noise ~10-15k) must still leave
-    // room for replay-time sink traces after boot.
-    private static final int MAX_TRACES = 50000;
+    // High cap: large apps (OWASP Benchmark war deploy noise ~45-60k) must
+    // still leave room for replay-time sink traces after boot. Tune per run
+    // via the VERIFIER_MAX_TRACES env var; the default 250000 keeps the trace
+    // file ~250MB worst case, comfortably inside the 512MB tmpfs and the
+    // daemon's read cap.
+    private static final int MAX_TRACES = maxTracesFromEnv();
     private static final int MAX_PARAM_LEN = 2048;
+
+    private static int maxTracesFromEnv() {
+        String v = System.getenv("VERIFIER_MAX_TRACES");
+        if (v != null && !v.isEmpty()) {
+            try {
+                int n = Integer.parseInt(v.trim());
+                if (n > 0) {
+                    return n;
+                }
+            } catch (NumberFormatException ignored) {
+                // fall through to the default
+            }
+        }
+        return 250000;
+    }
     private static int traceCount = 0;
     private static Path traceFile;
     private static boolean initDone = false;
@@ -158,6 +176,9 @@ public final class VerifierProbe {
         if (a instanceof byte[]) {
             byte[] b = (byte[]) a;
             s = new String(b, StandardCharsets.UTF_8).replace('\0', ' ');
+        } else if (a instanceof char[]) {
+            // M8-2: response-writer sinks pass char[] (PrintWriter.print/println(char[])).
+            s = new String((char[]) a);
         } else if (a instanceof String[]) {
             StringBuilder sb = new StringBuilder();
             for (String x : (String[]) a) {
