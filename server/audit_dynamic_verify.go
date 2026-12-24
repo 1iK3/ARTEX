@@ -12,12 +12,14 @@ package server
 // finding_dynamic_validations row and enqueues the serialized run.
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Autumn-27/artex/audit"
 	"github.com/Autumn-27/artex/db"
@@ -25,15 +27,29 @@ import (
 
 type auditDynamicVerifyRequest struct {
 	Confirm bool `json:"confirm"`
+	// Wait, when true, blocks the response until the run reaches a terminal
+	// status (verdict/failed) or the configured budget expires (M6-3).
+	Wait bool `json:"wait"`
+	// Entry overrides the replay entry for this finding (M6-1). Resolution
+	// order: override > task-level entry > source-derived > builtin template.
+	Entry *audit.DynamicVerifyEntryConfig `json:"entry,omitempty"`
+}
+
+type auditDynamicVerifyBatchItem struct {
+	ID    int64                           `json:"id"`
+	Entry *audit.DynamicVerifyEntryConfig `json:"entry,omitempty"`
 }
 
 type auditDynamicVerifyBatchRequest struct {
-	FindingIDs []int64 `json:"finding_ids"`
-	Confirm    bool    `json:"confirm"`
+	FindingIDs []int64                       `json:"finding_ids"`
+	Findings   []auditDynamicVerifyBatchItem `json:"findings,omitempty"`
+	Confirm    bool                          `json:"confirm"`
+	Wait       bool                          `json:"wait"`
 }
 
 // auditDynamicVerifyStart builds (preview) or enqueues (confirm) one finding's
-// dynamic verification.
+// dynamic verification. The request may carry an entry override (M6-1) and a
+// wait flag that turns confirm into a synchronous verdict (M6-3).
 func (s *Server) auditDynamicVerifyStart(w http.ResponseWriter, r *http.Request) {
 	t, ok := s.auditTaskForRequest(w, r)
 	if !ok {
@@ -49,6 +65,14 @@ func (s *Server) auditDynamicVerifyStart(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusBadRequest, "finding id 无效: "+err.Error())
 		return
 	}
+	var req auditDynamicVerifyRequest
+	_ = json.NewDecoder(r.Body).Decode(&req) // empty body = preview
+	if req.Entry != nil {
+		if err := validateRequestEntry(req.Entry); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
 	finding, err := s.m.pg.GetFinding(findingID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -58,13 +82,11 @@ func (s *Server) auditDynamicVerifyStart(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusNotFound, "finding 不存在")
 		return
 	}
-	plan, _, err := buildVerificationPlan(taskID, finding, t.AuditConfig)
+	plan, dv, err := buildVerificationPlan(taskID, finding, t.AuditConfig, req.Entry)
 	if err != nil {
 		writeDynamicVerifyError(w, err)
 		return
 	}
-	var req auditDynamicVerifyRequest
-	_ = json.NewDecoder(r.Body).Decode(&req) // empty body = preview
 	if !req.Confirm {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"plan":         plan,
@@ -80,9 +102,31 @@ func (s *Server) auditDynamicVerifyStart(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusAccepted, map[string]any{
+	if !req.Wait {
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"validation_id": v.ID,
+			"status":        v.Status,
+			"run_id":        plan.RunID,
+		})
+		return
+	}
+	// Synchronous mode: poll to a terminal status. The budget bounds the wait;
+	// the +120s covers container/image warm-up the budget does not account for.
+	pollCtx, cancel := context.WithTimeout(r.Context(), time.Duration(dv.Budget.TimeoutS)*time.Second+120*time.Second)
+	defer cancel()
+	v, err = waitDynamicValidation(pollCtx, s.m.pg, v.ID)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			writeErr(w, http.StatusGatewayTimeout, "等待验证结果超时（dynamic_verify.budget.timeout_s）")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
 		"validation_id": v.ID,
 		"status":        v.Status,
+		"verdict":       v.Verdict,
 		"run_id":        plan.RunID,
 	})
 }
@@ -120,6 +164,19 @@ func (s *Server) auditDynamicVerifyBatch(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	// M6-1: per-finding entry overrides keyed by finding id.
+	overrides := make(map[int64]*audit.DynamicVerifyEntryConfig, len(req.Findings))
+	for _, item := range req.Findings {
+		if item.Entry == nil {
+			continue
+		}
+		if err := validateRequestEntry(item.Entry); err != nil {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("findings[%d].entry: %v", item.ID, err))
+			return
+		}
+		overrides[item.ID] = item.Entry
+	}
+
 	results := make([]map[string]any, 0, len(req.FindingIDs))
 	for _, findingID := range req.FindingIDs {
 		entry := map[string]any{"finding_id": findingID}
@@ -133,7 +190,7 @@ func (s *Server) auditDynamicVerifyBatch(w http.ResponseWriter, r *http.Request)
 			entry["error"] = "finding 不存在"
 			continue
 		}
-		plan, _, err := buildVerificationPlan(taskID, finding, t.AuditConfig)
+		plan, _, err := buildVerificationPlan(taskID, finding, t.AuditConfig, overrides[findingID])
 		if err != nil {
 			entry["error"] = err.Error()
 			continue
@@ -145,6 +202,18 @@ func (s *Server) auditDynamicVerifyBatch(w http.ResponseWriter, r *http.Request)
 		v, err := s.enqueueVerification(r.Context(), t, findingID, plan)
 		if err != nil {
 			entry["error"] = err.Error()
+			continue
+		}
+		if req.Wait {
+			pollCtx, cancel := context.WithTimeout(r.Context(), time.Duration(dv.Budget.TimeoutS)*time.Second+120*time.Second)
+			v, err = waitDynamicValidation(pollCtx, s.m.pg, v.ID)
+			cancel()
+			if err != nil {
+				entry["error"] = "等待结果超时: " + err.Error()
+				continue
+			}
+			entry["status"] = v.Status
+			entry["verdict"] = v.Verdict
 			continue
 		}
 		entry["validation_id"] = v.ID
@@ -261,7 +330,7 @@ func (s *Server) auditDynamicVerifyRerun(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusNotFound, "finding 不存在")
 		return
 	}
-	plan, _, err := buildVerificationPlan(taskID, finding, t.AuditConfig)
+	plan, _, err := buildVerificationPlan(taskID, finding, t.AuditConfig, nil)
 	if err != nil {
 		writeDynamicVerifyError(w, err)
 		return
@@ -276,6 +345,46 @@ func (s *Server) auditDynamicVerifyRerun(w http.ResponseWriter, r *http.Request)
 		"previous_id":   old.ID,
 		"status":        v.Status,
 	})
+}
+
+// validateRequestEntry normalizes and validates a per-request entry override.
+// Unlike task-level config (where unknown encoders are dropped during
+// normalization), a per-request encoder typo is rejected loudly — the override
+// is authored in the request and must round-trip exactly.
+func validateRequestEntry(e *audit.DynamicVerifyEntryConfig) error {
+	if e == nil {
+		return errors.New("entry 覆写不能为空")
+	}
+	if enc := strings.ToLower(strings.TrimSpace(e.Encode)); enc != "" && enc != "url" {
+		return fmt.Errorf("entry 覆写 encode 必须是空或 \"url\"，实际 %q", e.Encode)
+	}
+	ee := audit.NormalizeDynamicVerifyEntryConfig(e)
+	if ee == nil {
+		return errors.New("entry 覆写缺少 path")
+	}
+	return audit.ValidateDynamicVerifyEntryConfig(ee)
+}
+
+// waitDynamicValidation polls a validation row until it reaches a terminal
+// status (verdict / failed) or the context expires (M6-3 synchronous mode).
+func waitDynamicValidation(ctx context.Context, pg *db.DB, id int64) (*db.DynamicValidation, error) {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		v, err := pg.GetDynamicValidation(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		switch v.Status {
+		case db.DynamicValidationVerdict, db.DynamicValidationFailed:
+			return v, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-ticker.C:
+		}
+	}
 }
 
 const dynamicVerdictHint = "sink 命中(含 token) + （响应差异或 egress 回调）→ confirmed；仅命中 → partially_confirmed；未命中 → not_reproduced；基础设施/预算失败 → blocked"

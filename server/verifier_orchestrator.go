@@ -169,7 +169,13 @@ func dynamicVerifyLanguageEligible(finding *db.DBFinding, dv *audit.DynamicVerif
 // buildVerificationPlan turns a finding into an executable plan. It is pure
 // (no daemon interaction), so it is unit-testable. Returns the normalized
 // dynamic-verify config alongside the plan.
-func buildVerificationPlan(taskID int64, finding *db.DBFinding, auditConfig json.RawMessage) (*verifier.Plan, *audit.DynamicVerifyConfig, error) {
+//
+// entryOverride, when non-nil, is a per-request replay entry that takes
+// precedence over every configured/default entry (M6-1). Resolution order:
+// override > task-level entries (explicitly configured for this CWE) >
+// best-effort derivation from the finding's source file (M6-2, only when no
+// task-level entry is configured) > builtin per-CWE template.
+func buildVerificationPlan(taskID int64, finding *db.DBFinding, auditConfig json.RawMessage, entryOverride *audit.DynamicVerifyEntryConfig) (*verifier.Plan, *audit.DynamicVerifyConfig, error) {
 	if finding == nil || finding.TaskID == nil || *finding.TaskID != taskID {
 		return nil, nil, errors.New("finding 不属于该任务")
 	}
@@ -190,9 +196,9 @@ func buildVerificationPlan(taskID int64, finding *db.DBFinding, auditConfig json
 	if dv.App == nil || strings.TrimSpace(dv.App.Jar) == "" {
 		return nil, dv, errors.New("dynamic_verify.app.jar 未配置（daemon 宿主上的应用 jar 路径）")
 	}
-	entry, ok := dynamicVerifyEntryFor(finding.CWEID, dv)
-	if !ok {
-		return nil, dv, fmt.Errorf("%w: CWE %s 无入口模板", errDynamicVerifyUnsupported, finding.CWEID)
+	entry, entryNote, err := resolveDynamicVerifyEntry(finding, dv, &cfg, entryOverride)
+	if err != nil {
+		return nil, dv, err
 	}
 
 	token := verifier.TaintToken()
@@ -216,6 +222,13 @@ func buildVerificationPlan(taskID int64, finding *db.DBFinding, auditConfig json
 		appFiles[containerPath] = hostPath
 	}
 	readyTimeout := time.Duration(dv.App.ReadyTimeoutS) * time.Second
+	notes := []string{
+		fmt.Sprintf("finding %d: %s %s:%d (verification=%s)", finding.ID, finding.CWEID, finding.CodePath, finding.CodeLine, finding.Verification),
+		"IAST M0：镜像需在 daemon 宿主本地（allowlist 按名字匹配），应用为预构建 jar",
+	}
+	if entryNote != "" {
+		notes = append(notes, entryNote)
+	}
 	plan := &verifier.Plan{
 		ProtocolVersion: verifier.ProtocolVersion,
 		RunID:           fmt.Sprintf("dynv-%d-%d-%d", taskID, finding.ID, time.Now().UnixNano()),
@@ -237,7 +250,7 @@ func buildVerificationPlan(taskID int64, finding *db.DBFinding, auditConfig json
 			BodyTemplate:  entry.BodyTemplate,
 			TaintPosition: entry.TaintPosition,
 			QueryParam:    entry.QueryParam,
-			Headers:       entryHeaders(entry),
+			Headers:       entryHeaders(*entry),
 		},
 		Payloads: verifier.PayloadsForFinding(finding.CWEID, token),
 		Probe: verifier.ProbeSpec{
@@ -250,12 +263,50 @@ func buildVerificationPlan(taskID int64, finding *db.DBFinding, auditConfig json
 		Budget: *budget,
 		Token:  token,
 		Source: verifier.SourceRef{Kind: "path", LocalPath: cfg.LocalPath},
-		Notes: []string{
-			fmt.Sprintf("finding %d: %s %s:%d (verification=%s)", finding.ID, finding.CWEID, finding.CodePath, finding.CodeLine, finding.Verification),
-			"IAST M0：镜像需在 daemon 宿主本地（allowlist 按名字匹配），应用为预构建 jar",
-		},
+		Notes:  notes,
+	}
+	if entry.Encode != "" {
+		// M6-4: propagate the entry-level encoder to every payload variant.
+		for i := range plan.Payloads {
+			plan.Payloads[i].Encode = entry.Encode
+		}
 	}
 	return plan, dv, nil
+}
+
+// resolveDynamicVerifyEntry picks the replay entry for a finding (M6-1/2):
+// per-request override > task-level entry for this CWE > derivation from the
+// source file > builtin template. The returned note explains a derived entry
+// (it is surfaced in the plan for operator review). Errors surface only when
+// neither an explicit/derived entry nor a builtin template exists.
+func resolveDynamicVerifyEntry(finding *db.DBFinding, dv *audit.DynamicVerifyConfig, cfg *audit.Config, entryOverride *audit.DynamicVerifyEntryConfig) (*audit.DynamicVerifyEntryConfig, string, error) {
+	if entryOverride != nil {
+		ee := audit.NormalizeDynamicVerifyEntryConfig(entryOverride)
+		if ee == nil {
+			return nil, "", errors.New("dynamic_verify 覆写 entry 缺少 path")
+		}
+		if err := audit.ValidateDynamicVerifyEntryConfig(ee); err != nil {
+			return nil, "", err
+		}
+		note := "entry 覆写生效：" + ee.Method + " " + ee.Path + "（" + ee.TaintPosition + "）"
+		return ee, note, nil
+	}
+	if dv.Entries != nil {
+		if e, ok := dv.Entries[finding.CWEID]; ok && e != nil {
+			ee := audit.NormalizeDynamicVerifyEntryConfig(e)
+			if ee != nil {
+				return ee, "", nil // task-level entry, no note
+			}
+		}
+	}
+	if entry, note, ok := deriveDynamicVerifyEntry(finding, cfg); ok {
+		return entry, note, nil
+	}
+	if entry, ok := dynamicVerifyEntryFor(finding.CWEID, dv); ok {
+		builtin := entry
+		return &builtin, "", nil
+	}
+	return nil, "", fmt.Errorf("%w: CWE %s 无入口模板且无法推导", errDynamicVerifyUnsupported, finding.CWEID)
 }
 
 // verificationServices maps the task-level sidecar config to the daemon plan

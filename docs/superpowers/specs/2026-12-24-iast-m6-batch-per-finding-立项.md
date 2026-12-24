@@ -64,4 +64,36 @@
 
 ## 4. 提交
 
-- M6 提交（audit/config.go、server/audit_dynamic_verify.go + test、server/verifier_orchestrator.go、cmd/verifier（如有）、本立项文档）→ 推送 feat/code-audit。
+- M6 提交（audit/config.go、server/audit_dynamic_verify.go + test、server/verifier_orchestrator.go、server/verifier_derive.go + test、cmd/verifier/verify.go + test、verifier/types.go、本立项文档）→ 推送 feat/code-audit。
+
+## 5. 实施记录（2026-12-24）
+
+### 5.1 落地
+
+- **M6-1 per-finding entry**：`buildVerificationPlan(taskID, finding, auditConfig, entryOverride)` 第 4 参；`resolveDynamicVerifyEntry` 优先级 = 请求体 entry > 任务级 `entries[cwe]` > 自动推导 > 内置模板，推导结果写入 plan notes；batch 请求体 `findings:[{id,entry}]`、单条请求体 `{confirm,entry,wait}`；**零容器重启**。
+- **M6-2 自动推导**（`server/verifier_derive.go`）：读 finding 源码文件（`cfg.LocalPath+CodePath`，≤256KB），正则提取 `@WebServlet`/Spring `@*Mapping` 路由、`getName().equals("x")`/`new Cookie("x",…)` → cookie 源、`getHeader("x")` → header 源、`getParameter("x")` → query 源；`doPost`→POST / `doGet`→GET / 默认 POST；无注解 → 降级内置模板并标注。推导状态在 plan notes 可复核，人工 entry 永远优先。
+- **M6-3 批量聚合**：batch `wait:true` 同步返回 per-finding verdict + 汇总（脚本端计时 145s/7 例）；`waitDynamicValidation` 轮询 2s，预算 `timeout_s+120s`，超时 504。
+- **M6-4 payload encode**：`Payload.Encode∈{"","url"}`，daemon 注入前 `url.QueryEscape`（body/header/cookie 通道；query 通道恒转义），`ValidateDynamicVerifyEntryConfig` 校验。
+
+### 5.2 E2E 结果（OWASP Benchmark 任务 122，零配置零重启）
+
+单次 batch（findings 321/325/327/328/329/336/337，全部 entry 自动推导，无任务级 entries）：
+
+| finding | 推导 entry | verdict |
+|---|---|---|
+| 321 (00065) | POST /pathtraver-00/BenchmarkTest00065 cookie:BenchmarkTest00065 | confirmed（44,505 traces，3 responses） |
+| 325 (01908) | POST /pathtraver-02/BenchmarkTest01908 header:BenchmarkTest01908 | confirmed |
+| 327 (00001) | POST /pathtraver-00/BenchmarkTest00001 cookie:BenchmarkTest00001 | confirmed |
+| 328 (00002) | POST /pathtraver-00/BenchmarkTest00002 cookie:BenchmarkTest00002 | partially_confirmed（sink 命中 token，响应恒定） |
+| 329 (01034) | POST /pathtraver-01/BenchmarkTest01034 header:BenchmarkTest01034 | partially_confirmed（同上） |
+| 336 (00953) | POST /pathtraver-01/BenchmarkTest00953 cookie:BenchmarkTest00953 | confirmed |
+| 337 (00956) | POST /pathtraver-01/BenchmarkTest00956 cookie:BenchmarkTest00956 | confirmed |
+
+- 5 cookie + 2 header 用例，7 例 145s（~20s/例，独立容器），全部回写 confirmed 0.95/0.97 + `dynamic_validations` 回链（78-84）。
+- 对比 M5 流程（4 例 4 次改配置 + 重启容器，每次 ~2-4 分钟）：**M6 单次调用零重启**，推导正确率 7/7。
+- 全量回归 go test ./... 绿；提交推送 feat/code-audit。
+
+### 5.3 遗留
+
+- cookie/header 源之外的通道（如 `getParameterValues` 数组注入、`X-Forwarded-*` 等中间件头）暂用显式 entry 覆盖；
+- 四态分布中 partially_confirmed（响应恒定用例）可申诉为 confirmed（已有手动端点）；并发执行留 M7。

@@ -483,3 +483,46 @@ func TestValidateDynamicVerifyServices(t *testing.T) {
 		t.Errorf("bad ready_port: err = %v", err)
 	}
 }
+
+func TestNormalizeDynamicVerifyEntryConfigEncode(t *testing.T) {
+	// M6-4: encode is trimmed/lowercased; unknown encoders are dropped.
+	e := NormalizeDynamicVerifyEntryConfig(&DynamicVerifyEntryConfig{Path: "/x", Encode: "URL"})
+	if e == nil || e.Encode != "url" {
+		t.Fatalf("encode normalize = %+v", e)
+	}
+	e = NormalizeDynamicVerifyEntryConfig(&DynamicVerifyEntryConfig{Path: "/x", Encode: "base64"})
+	if e == nil || e.Encode != "" {
+		t.Fatalf("unknown encoder must drop: %+v", e)
+	}
+	// Defaults still apply.
+	e = NormalizeDynamicVerifyEntryConfig(&DynamicVerifyEntryConfig{Path: "/x"})
+	if e == nil || e.Method != "GET" || e.TaintPosition != "query" {
+		t.Fatalf("defaults = %+v", e)
+	}
+	if NormalizeDynamicVerifyEntryConfig(&DynamicVerifyEntryConfig{}) != nil {
+		t.Fatalf("path-less entry must normalize to nil")
+	}
+}
+
+func TestValidateDynamicVerifyEntryConfigEncode(t *testing.T) {
+	// M6-4: only "" and "url" pass; body-ish positions reject nothing extra.
+	good := []*DynamicVerifyEntryConfig{
+		{Path: "/a"},
+		{Path: "/a", Encode: "url"},
+		{Path: "/a", Encode: "", TaintPosition: "cookie:X"},
+	}
+	for _, e := range good {
+		if err := ValidateDynamicVerifyEntryConfig(e); err != nil {
+			t.Errorf("entry %+v rejected: %v", e, err)
+		}
+	}
+	bad := []*DynamicVerifyEntryConfig{
+		{Path: "/a", Encode: "base64"},
+		{Path: "/a", TaintPosition: "magnet:1"},
+	}
+	for _, e := range bad {
+		if err := ValidateDynamicVerifyEntryConfig(e); err == nil {
+			t.Errorf("entry %+v accepted, want error", e)
+		}
+	}
+}

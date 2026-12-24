@@ -152,6 +152,63 @@ type DynamicVerifyEntryConfig struct {
 	// templating the header here; cookies are supported via
 	// taint_position=cookie:<name> (or a literal Cookie header).
 	Headers map[string]string `json:"headers,omitempty"`
+	// Encode optionally percent-encodes payload values before injection
+	// ("url" = url.QueryEscape). Non-query injection points only: body
+	// templates and header/cookie values, where the channel restricts
+	// characters (RFC 6265 cookie-octet excludes '/', ';', '=' ...) and the
+	// app decodes on arrival (URLDecoder.decode). Empty keeps values verbatim.
+	// M6-4 addition.
+	Encode string `json:"encode,omitempty"`
+}
+
+// NormalizeDynamicVerifyEntryConfig trims one replay entry and fills method /
+// taint-position defaults. It is shared by task-level config normalization and
+// per-request entry overrides (M6-1). Returns nil when the entry has no route.
+func NormalizeDynamicVerifyEntryConfig(e *DynamicVerifyEntryConfig) *DynamicVerifyEntryConfig {
+	if e == nil {
+		return nil
+	}
+	ee := *e
+	ee.Method = strings.ToUpper(strings.TrimSpace(ee.Method))
+	ee.Path = strings.TrimSpace(ee.Path)
+	ee.TaintPosition = strings.TrimSpace(ee.TaintPosition)
+	ee.QueryParam = strings.TrimSpace(ee.QueryParam)
+	ee.BodyTemplate = strings.TrimSpace(ee.BodyTemplate)
+	ee.ContentType = strings.TrimSpace(ee.ContentType)
+	ee.Encode = strings.ToLower(strings.TrimSpace(ee.Encode))
+	if ee.Encode != "" && ee.Encode != "url" {
+		ee.Encode = "" // unknown encoders are dropped (validate rejects them)
+	}
+	if len(ee.Headers) > 0 {
+		headers := make(map[string]string, len(ee.Headers))
+		for k, v := range ee.Headers {
+			k, v = strings.TrimSpace(k), strings.TrimSpace(v)
+			if k == "" {
+				continue
+			}
+			headers[k] = v
+		}
+		ee.Headers = headers
+	}
+	if ee.Path == "" {
+		return nil // no route → unusable
+	}
+	if ee.Method == "" {
+		ee.Method = "GET"
+	}
+	if ee.TaintPosition == "" {
+		ee.TaintPosition = "query"
+	}
+	return &ee
+}
+
+// ValidateDynamicVerifyEntryConfig validates one normalized replay entry. Used
+// for task-level entries and for per-request overrides (M6-1).
+func ValidateDynamicVerifyEntryConfig(e *DynamicVerifyEntryConfig) error {
+	if e == nil {
+		return errors.New("dynamic_verify entry 不能为空")
+	}
+	return validateDynamicVerifyEntry(e, "override")
 }
 
 // DynamicVerifyBudget bounds a single verification run.
@@ -400,37 +457,9 @@ func NormalizeDynamicVerifyConfig(cfg *DynamicVerifyConfig) *DynamicVerifyConfig
 	if len(out.Entries) > 0 {
 		entries := make(map[string]*DynamicVerifyEntryConfig, len(out.Entries))
 		for cwe, e := range out.Entries {
-			if e == nil {
-				continue
+			if ee := NormalizeDynamicVerifyEntryConfig(e); ee != nil {
+				entries[cwe] = ee
 			}
-			ee := *e
-			ee.Method = strings.ToUpper(strings.TrimSpace(ee.Method))
-			ee.Path = strings.TrimSpace(ee.Path)
-			ee.TaintPosition = strings.TrimSpace(ee.TaintPosition)
-			ee.QueryParam = strings.TrimSpace(ee.QueryParam)
-			ee.BodyTemplate = strings.TrimSpace(ee.BodyTemplate)
-			ee.ContentType = strings.TrimSpace(ee.ContentType)
-			if len(ee.Headers) > 0 {
-				headers := make(map[string]string, len(ee.Headers))
-				for k, v := range ee.Headers {
-					k, v = strings.TrimSpace(k), strings.TrimSpace(v)
-					if k == "" {
-						continue
-					}
-					headers[k] = v
-				}
-				ee.Headers = headers
-			}
-			if ee.Path == "" {
-				continue // drop entries without a route
-			}
-			if ee.Method == "" {
-				ee.Method = "GET"
-			}
-			if ee.TaintPosition == "" {
-				ee.TaintPosition = "query"
-			}
-			entries[cwe] = &ee
 		}
 		out.Entries = entries
 	}
@@ -508,33 +537,8 @@ func validateDynamicVerifyConfig(cfg *DynamicVerifyConfig) error {
 		if e == nil {
 			continue
 		}
-		if !strings.HasPrefix(strings.TrimSpace(e.Path), "/") {
-			return fmt.Errorf("dynamic_verify.entries[%s].path 必须以 / 开头", cwe)
-		}
-		pos := strings.TrimSpace(e.TaintPosition)
-		switch pos {
-		case "", "query", "body", "path":
-		default:
-			name := ""
-			switch {
-			case strings.HasPrefix(pos, "header:"):
-				name = strings.TrimPrefix(pos, "header:")
-			case strings.HasPrefix(pos, "cookie:"):
-				name = strings.TrimPrefix(pos, "cookie:")
-			default:
-				return fmt.Errorf("dynamic_verify.entries[%s].taint_position 必须是 query|body|path|header:<name>|cookie:<name>", cwe)
-			}
-			if !headerTokenName(name) {
-				return fmt.Errorf("dynamic_verify.entries[%s].taint_position %q 的头/ Cookie 名非法", cwe, pos)
-			}
-		}
-		for k, v := range e.Headers {
-			if !headerTokenName(k) {
-				return fmt.Errorf("dynamic_verify.entries[%s].headers 头名 %q 非法", cwe, k)
-			}
-			if strings.ContainsAny(v, "\r\n") {
-				return fmt.Errorf("dynamic_verify.entries[%s].headers[%s] 不能包含 CR/LF", cwe, k)
-			}
+		if err := validateDynamicVerifyEntry(e, cwe); err != nil {
+			return err
 		}
 	}
 	seen := make(map[string]bool, len(cfg.Services))
@@ -552,6 +556,43 @@ func validateDynamicVerifyConfig(cfg *DynamicVerifyConfig) error {
 		}
 		if s.ReadyPort < 0 || s.ReadyPort > 65535 {
 			return fmt.Errorf("dynamic_verify.services[%s].ready_port 必须在 0..65535 之间", name)
+		}
+	}
+	return nil
+}
+
+// validateDynamicVerifyEntry validates one replay entry (task-level or
+// per-request override). cwe names the context for error messages.
+func validateDynamicVerifyEntry(e *DynamicVerifyEntryConfig, cwe string) error {
+	if !strings.HasPrefix(strings.TrimSpace(e.Path), "/") {
+		return fmt.Errorf("dynamic_verify.entries[%s].path 必须以 / 开头", cwe)
+	}
+	pos := strings.TrimSpace(e.TaintPosition)
+	switch pos {
+	case "", "query", "body", "path":
+	default:
+		name := ""
+		switch {
+		case strings.HasPrefix(pos, "header:"):
+			name = strings.TrimPrefix(pos, "header:")
+		case strings.HasPrefix(pos, "cookie:"):
+			name = strings.TrimPrefix(pos, "cookie:")
+		default:
+			return fmt.Errorf("dynamic_verify.entries[%s].taint_position 必须是 query|body|path|header:<name>|cookie:<name>", cwe)
+		}
+		if !headerTokenName(name) {
+			return fmt.Errorf("dynamic_verify.entries[%s].taint_position %q 的头/ Cookie 名非法", cwe, pos)
+		}
+	}
+	if enc := strings.ToLower(strings.TrimSpace(e.Encode)); enc != "" && enc != "url" {
+		return fmt.Errorf("dynamic_verify.entries[%s].encode 必须是空或 \"url\"，实际 %q", cwe, e.Encode)
+	}
+	for k, v := range e.Headers {
+		if !headerTokenName(k) {
+			return fmt.Errorf("dynamic_verify.entries[%s].headers 头名 %q 非法", cwe, k)
+		}
+		if strings.ContainsAny(v, "\r\n") {
+			return fmt.Errorf("dynamic_verify.entries[%s].headers[%s] 不能包含 CR/LF", cwe, k)
 		}
 	}
 	return nil

@@ -4,6 +4,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -27,10 +30,139 @@ func dynvFinding(taskID int64, cwe, path string, verification string) *db.DBFind
 	}
 }
 
+// writeDeriveFixture writes a Java source that derivation would turn into a
+// replay entry (route /derived, POST, query source "vector").
+func writeDeriveFixture(t *testing.T, dir string) {
+	t.Helper()
+	src := `package com.example;
+import java.io.*;
+import javax.servlet.*;
+import javax.servlet.http.*;
+@WebServlet("/derived")
+public class BenchmarkTest00001 extends HttpServlet {
+  public void doPost(HttpServletRequest request, HttpServletResponse response) {
+    String vector = request.getParameter("vector");
+    File f = new File(vector);
+  }
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "BenchmarkTest00001.java"), []byte(src), 0o644); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+}
+
+func TestBuildVerificationPlanEntryOverride(t *testing.T) {
+	dir := t.TempDir()
+	writeDeriveFixture(t, dir)
+	cfg := `{"source_type":"local","local_path":` + strconv.Quote(filepath.ToSlash(dir)) + `,"depth":"quick","dynamic_verify":{"enabled":true,"languages":["java"],"max_findings":5,"budget":{"timeout_s":60,"memory_mb":1024},"app":{"jar":"/tmp/testapp.jar","port":8788},"entries":{"CWE-22":{"path":"/configured","query_param":"filepath"}}}}`
+	taskID := int64(9)
+	override := &audit.DynamicVerifyEntryConfig{
+		Method:        "POST",
+		Path:          "/pathtraver-00/BenchmarkTest00001",
+		TaintPosition: "cookie:BenchmarkTest00001",
+		Encode:        "url",
+	}
+	// Override must win over the configured task entry AND over the derived
+	// entry the fixture file would produce.
+	plan, _, err := buildVerificationPlan(taskID, dynvFinding(taskID, "CWE-22", "BenchmarkTest00001.java", "candidate"), json.RawMessage(cfg), override)
+	if err != nil {
+		t.Fatalf("buildVerificationPlan: %v", err)
+	}
+	if plan.Entry.Method != "POST" || plan.Entry.Path != "/pathtraver-00/BenchmarkTest00001" || plan.Entry.TaintPosition != "cookie:BenchmarkTest00001" {
+		t.Errorf("entry = %+v, want the override", plan.Entry)
+	}
+	if plan.Entry.Headers["Cookie"] != "" {
+		t.Errorf("cookie injection must use taint_position, not a literal header: %+v", plan.Entry.Headers)
+	}
+	for i, p := range plan.Payloads {
+		if p.Encode != "url" {
+			t.Errorf("payloads[%d].Encode = %q, want url (propagated from entry)", i, p.Encode)
+		}
+	}
+	found := false
+	for _, n := range plan.Notes {
+		if strings.Contains(n, "覆写生效") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("notes = %v, want an override note", plan.Notes)
+	}
+}
+
+func TestResolveDynamicVerifyEntryPrecedence(t *testing.T) {
+	dir := t.TempDir()
+	writeDeriveFixture(t, dir)
+	dv := &audit.DynamicVerifyConfig{
+		Enabled: true,
+		App:     &audit.DynamicVerifyApp{Jar: "/tmp/app.jar", Port: 8788},
+		Entries: map[string]*audit.DynamicVerifyEntryConfig{
+			"CWE-22": {Method: "GET", Path: "/configured", QueryParam: "filepath"},
+		},
+	}
+	cfg := &audit.Config{LocalPath: filepath.ToSlash(dir)}
+	finding := dynvFinding(9, "CWE-22", "BenchmarkTest00001.java", "candidate")
+
+	// Task-level entry wins over derivation.
+	entry, note, err := resolveDynamicVerifyEntry(finding, dv, cfg, nil)
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if entry.Path != "/configured" || note != "" {
+		t.Errorf("task entry precedence: entry=%+v note=%q", entry, note)
+	}
+
+	// No task entry → derivation kicks in.
+	dv2 := &audit.DynamicVerifyConfig{
+		Enabled: true,
+		App:     &audit.DynamicVerifyApp{Jar: "/tmp/app.jar", Port: 8788},
+	}
+	entry, note, err = resolveDynamicVerifyEntry(finding, dv2, cfg, nil)
+	if err != nil {
+		t.Fatalf("resolve (derive): %v", err)
+	}
+	if entry.Path != "/derived" || entry.Method != "POST" || entry.QueryParam != "vector" {
+		t.Errorf("derived entry = %+v", entry)
+	}
+	if !strings.Contains(note, "自动推导") {
+		t.Errorf("note = %q, want derivation note", note)
+	}
+
+	// Derivation is skipped when the source file is unavailable.
+	entry, _, err = resolveDynamicVerifyEntry(dynvFinding(9, "CWE-22", "Missing.java", "candidate"), dv2, cfg, nil)
+	if err != nil {
+		t.Fatalf("resolve (missing file): %v", err)
+	}
+	if entry.Path == "/derived" {
+		t.Errorf("derivation must not fire for missing files")
+	}
+}
+
+func TestValidateRequestEntry(t *testing.T) {
+	good := &audit.DynamicVerifyEntryConfig{Path: "/benchmark/Test", Method: "post", TaintPosition: "cookie:X", Encode: "URL"}
+	if err := validateRequestEntry(good); err != nil {
+		t.Fatalf("valid override rejected: %v", err)
+	}
+	bad := []*audit.DynamicVerifyEntryConfig{
+		{Path: "no-slash"},
+		{Path: "/a", TaintPosition: "bodyish"},
+		{Path: "/a", Encode: "base64"},
+		{Path: "/a", Headers: map[string]string{"X-A": "v\r\nX: y"}}, // interior CRLF
+	}
+	for _, e := range bad {
+		if err := validateRequestEntry(e); err == nil {
+			t.Errorf("override %+v accepted, want error", e)
+		}
+	}
+	if err := validateRequestEntry(nil); err == nil {
+		t.Errorf("nil override accepted, want error")
+	}
+}
+
 func TestBuildVerificationPlanEntriesOverride(t *testing.T) {
 	cfg := `{"source_type":"local","local_path":"/workspaces/java-sec-code","depth":"quick","dynamic_verify":{"enabled":true,"languages":["java"],"max_findings":5,"budget":{"timeout_s":120,"memory_mb":2048,"cpus":2},"app":{"jar":"/tmp/java-sec-code.jar","port":8788,"ready_timeout_s":300,"command":["/opt/jdk8/bin/java","-jar","/app/testapp.jar","--server.port=8788"],"files":{"/app/jsc-extra.properties":"/tmp/jsc-extra.properties"}},"entries":{"CWE-78":{"path":"/rce/runtime/exec","query_param":"cmd"},"CWE-22":{"path":"/path_traversal/vul","query_param":"filepath"},"CWE-918":{"path":"/ssrf/urlConnection/vuln","query_param":"url"}}}}`
 	taskID := int64(9)
-	plan, dv, err := buildVerificationPlan(taskID, dynvFinding(taskID, "CWE-78", "CommandController.java", "candidate"), json.RawMessage(cfg))
+	plan, dv, err := buildVerificationPlan(taskID, dynvFinding(taskID, "CWE-78", "CommandController.java", "candidate"), json.RawMessage(cfg), nil)
 	if err != nil {
 		t.Fatalf("buildVerificationPlan: %v", err)
 	}
@@ -53,7 +185,7 @@ func TestBuildVerificationPlanEntriesOverride(t *testing.T) {
 		t.Errorf("CWE-78 entry = %+v", plan.Entry)
 	}
 	// empty override fields fall back to built-in values
-	plan2, _, err := buildVerificationPlan(taskID, dynvFinding(taskID, "CWE-22", "PathTraversal.java", "candidate"), json.RawMessage(cfg))
+	plan2, _, err := buildVerificationPlan(taskID, dynvFinding(taskID, "CWE-22", "PathTraversal.java", "candidate"), json.RawMessage(cfg), nil)
 	if err != nil {
 		t.Fatalf("plan2: %v", err)
 	}
@@ -64,7 +196,7 @@ func TestBuildVerificationPlanEntriesOverride(t *testing.T) {
 		t.Errorf("normalized override = %+v", e)
 	}
 	// a CWE without payload support stays unsupported regardless of entries
-	_, _, err = buildVerificationPlan(taskID, dynvFinding(taskID, "CWE-441", "Other.java", "candidate"), json.RawMessage(cfg))
+	_, _, err = buildVerificationPlan(taskID, dynvFinding(taskID, "CWE-441", "Other.java", "candidate"), json.RawMessage(cfg), nil)
 	if err == nil || !strings.Contains(err.Error(), "尚无载荷模板") {
 		t.Errorf("CWE-441: err = %v", err)
 	}
@@ -78,7 +210,7 @@ func TestBuildVerificationPlanContentType(t *testing.T) {
 	cfg := `{"source_type":"local","local_path":"/workspaces/java-sec-code","depth":"quick","dynamic_verify":{"enabled":true,"languages":["java"],"max_findings":5,"app":{"jar":"/tmp/java-sec-code.jar","port":8788},"entries":{"CWE-502":{"path":"/fastjson/deserialize","body_template":"$PAYLOAD","content_type":"application/json"},"CWE-434":{"path":"/upload","body_template":"$PAYLOAD","content_type":"multipart/form-data; boundary=ArtexBoundary"}}}}`
 	taskID := int64(9)
 
-	plan, _, err := buildVerificationPlan(taskID, dynvFinding(taskID, "CWE-502", "Fastjson.java", "candidate"), json.RawMessage(cfg))
+	plan, _, err := buildVerificationPlan(taskID, dynvFinding(taskID, "CWE-502", "Fastjson.java", "candidate"), json.RawMessage(cfg), nil)
 	if err != nil {
 		t.Fatalf("CWE-502 plan: %v", err)
 	}
@@ -95,7 +227,7 @@ func TestBuildVerificationPlanContentType(t *testing.T) {
 		t.Errorf("CWE-502 payloads = %+v", plan.Payloads)
 	}
 
-	plan434, _, err := buildVerificationPlan(taskID, dynvFinding(taskID, "CWE-434", "FileUpload.java", "candidate"), json.RawMessage(cfg))
+	plan434, _, err := buildVerificationPlan(taskID, dynvFinding(taskID, "CWE-434", "FileUpload.java", "candidate"), json.RawMessage(cfg), nil)
 	if err != nil {
 		t.Fatalf("CWE-434 plan: %v", err)
 	}
@@ -120,7 +252,7 @@ func TestBuildVerificationPlanCookieAndHeaders(t *testing.T) {
 	cfg := `{"source_type":"local","local_path":"/workspaces/benchmark","depth":"quick","dynamic_verify":{"enabled":true,"languages":["java"],"max_findings":5,"app":{"jar":"/tmp/benchmark.war","port":8788},"entries":{"CWE-22":{"path":"/pathtraver-00/BenchmarkTest00001","taint_position":"cookie:BenchmarkTest00001"},"CWE-918":{"path":"/fetch","taint_position":"header:X-Target","headers":{"Authorization":"Bearer $PAYLOAD","X-Custom-Context":"$PAYLOAD"}}}}}`
 	taskID := int64(9)
 
-	plan, _, err := buildVerificationPlan(taskID, dynvFinding(taskID, "CWE-22", "BenchmarkTest00001.java", "candidate"), json.RawMessage(cfg))
+	plan, _, err := buildVerificationPlan(taskID, dynvFinding(taskID, "CWE-22", "BenchmarkTest00001.java", "candidate"), json.RawMessage(cfg), nil)
 	if err != nil {
 		t.Fatalf("CWE-22 cookie plan: %v", err)
 	}
@@ -131,7 +263,7 @@ func TestBuildVerificationPlanCookieAndHeaders(t *testing.T) {
 		t.Errorf("unexpected static Cookie header: %q", got)
 	}
 
-	plan918, _, err := buildVerificationPlan(taskID, dynvFinding(taskID, "CWE-918", "SSRF.java", "candidate"), json.RawMessage(cfg))
+	plan918, _, err := buildVerificationPlan(taskID, dynvFinding(taskID, "CWE-918", "SSRF.java", "candidate"), json.RawMessage(cfg), nil)
 	if err != nil {
 		t.Fatalf("CWE-918 header plan: %v", err)
 	}
@@ -151,7 +283,7 @@ func TestBuildVerificationPlanCookieAndHeaders(t *testing.T) {
 func TestBuildVerificationPlanServices(t *testing.T) {
 	cfg := `{"source_type":"local","local_path":"/workspaces/java-sec-code","depth":"quick","dynamic_verify":{"enabled":true,"languages":["java"],"max_findings":5,"budget":{"timeout_s":120,"memory_mb":2048,"cpus":2},"app":{"jar":"/tmp/java-sec-code.jar","port":8788},"services":[{"name":"mysql-svc","image":"mysql:5.7","env":{"MYSQL_ROOT_PASSWORD":"root","MYSQL_DATABASE":"java_sec_code"},"files":{"/docker-entrypoint-initdb.d/seed.sql":"/tmp/seed.sql"},"ready_port":3306}]}}`
 	taskID := int64(9)
-	plan, dv, err := buildVerificationPlan(taskID, dynvFinding(taskID, "CWE-89", "SQLI.java", "candidate"), json.RawMessage(cfg))
+	plan, dv, err := buildVerificationPlan(taskID, dynvFinding(taskID, "CWE-89", "SQLI.java", "candidate"), json.RawMessage(cfg), nil)
 	if err != nil {
 		t.Fatalf("buildVerificationPlan: %v", err)
 	}
@@ -173,7 +305,7 @@ func TestBuildVerificationPlanServices(t *testing.T) {
 	}
 	// no services: plan carries none, not an empty slice-ish surprise
 	noSvc := `{"source_type":"local","local_path":"/workspaces/app","depth":"quick","dynamic_verify":{"enabled":true,"languages":["java"],"app":{"jar":"/tmp/app.jar","port":8788}}}`
-	plan2, _, err := buildVerificationPlan(taskID, dynvFinding(taskID, "CWE-89", "SQLI.java", "candidate"), json.RawMessage(noSvc))
+	plan2, _, err := buildVerificationPlan(taskID, dynvFinding(taskID, "CWE-89", "SQLI.java", "candidate"), json.RawMessage(noSvc), nil)
 	if err != nil {
 		t.Fatalf("plan2: %v", err)
 	}
@@ -185,7 +317,7 @@ func TestBuildVerificationPlanServices(t *testing.T) {
 func TestBuildVerificationPlan(t *testing.T) {
 	taskID := int64(9)
 	finding := dynvFinding(taskID, "CWE-22", "ResourceController.java", "candidate")
-	plan, dv, err := buildVerificationPlan(taskID, finding, json.RawMessage(dynvJavaConfig))
+	plan, dv, err := buildVerificationPlan(taskID, finding, json.RawMessage(dynvJavaConfig), nil)
 	if err != nil {
 		t.Fatalf("buildVerificationPlan: %v", err)
 	}
@@ -306,7 +438,7 @@ func TestBuildVerificationPlanErrors(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, _, err := buildVerificationPlan(taskID, tc.finding, json.RawMessage(tc.cfg))
+			_, _, err := buildVerificationPlan(taskID, tc.finding, json.RawMessage(tc.cfg), nil)
 			if err == nil {
 				t.Fatal("want error, got nil")
 			}

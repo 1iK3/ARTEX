@@ -424,7 +424,7 @@ func buildReplayRequest(base string, e verifier.EntrySpec, pl *verifier.Payload,
 			}
 			target = appendQuery(target, qp, pl.Value)
 		case e.TaintPosition == "body":
-			body = strings.NewReader(strings.ReplaceAll(e.BodyTemplate, "$PAYLOAD", pl.Value))
+			body = strings.NewReader(strings.ReplaceAll(e.BodyTemplate, "$PAYLOAD", payloadEncoded(pl)))
 		case strings.HasPrefix(e.TaintPosition, "header:"):
 			// header injection handled below
 		}
@@ -437,7 +437,7 @@ func buildReplayRequest(base string, e verifier.EntrySpec, pl *verifier.Payload,
 	}
 	payloadValue := ""
 	if pl != nil {
-		payloadValue = pl.Value
+		payloadValue = payloadEncoded(pl)
 	}
 	for k, v := range e.Headers {
 		// Header templates may carry the injection point itself (Authorization:
@@ -450,10 +450,10 @@ func buildReplayRequest(base string, e verifier.EntrySpec, pl *verifier.Payload,
 	if pl != nil {
 		switch {
 		case strings.HasPrefix(e.TaintPosition, "header:"):
-			req.Header.Set(strings.TrimPrefix(e.TaintPosition, "header:"), pl.Value)
+			req.Header.Set(strings.TrimPrefix(e.TaintPosition, "header:"), payloadValue)
 		case strings.HasPrefix(e.TaintPosition, "cookie:"):
 			if name := strings.TrimPrefix(e.TaintPosition, "cookie:"); name != "" {
-				pair := name + "=" + pl.Value
+				pair := name + "=" + payloadValue
 				if prev := req.Header.Get("Cookie"); prev != "" {
 					req.Header.Set("Cookie", prev+"; "+pair)
 				} else {
@@ -466,6 +466,19 @@ func buildReplayRequest(base string, e verifier.EntrySpec, pl *verifier.Payload,
 		}
 	}
 	return req, nil
+}
+
+// payloadEncoded returns the payload value, percent-encoded when the variant
+// requests it (Encode == "url", M6-4). The query position is excluded: it is
+// always escaped by appendQuery and double-escaping would corrupt it.
+func payloadEncoded(pl *verifier.Payload) string {
+	if pl == nil {
+		return ""
+	}
+	if pl.Encode == "url" {
+		return url.QueryEscape(pl.Value)
+	}
+	return pl.Value
 }
 
 func appendQuery(target, key, value string) string {

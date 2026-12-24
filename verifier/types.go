@@ -130,6 +130,12 @@ type Payload struct {
 	Expect      string   `json:"expect"`                 // optional hint: "sink","response-diff","egress","time"
 	TimeoutMS   int      `json:"timeout_ms,omitempty"`   // per-request timeout
 	RepeatCount int      `json:"repeat_count,omitempty"` // retries of the same variant (default 1)
+	// Encode optionally percent-encodes the value before injection ("url").
+	// The daemon applies url.QueryEscape at non-query injection points (body
+	// templates, header/cookie values) — channels whose character set is
+	// restricted (RFC 6265 cookie-octet) and apps that decode on arrival.
+	// M6-4 addition; the query position is always escaped by appendQuery.
+	Encode string `json:"encode,omitempty"`
 }
 
 // ProbeSpec is the instrumentation contract.

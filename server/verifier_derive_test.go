@@ -1,0 +1,111 @@
+package server
+
+// M6-2: unit tests for source-derived replay entries.
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/Autumn-27/artex/audit"
+	"github.com/Autumn-27/artex/db"
+)
+
+func deriveFixture(t *testing.T, dir, name, src string) *db.DBFinding {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(src), 0o644); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	return &db.DBFinding{ID: 1, CWEID: "CWE-22", CodePath: name, CodeLine: 10, Verification: "candidate"}
+}
+
+func deriveCfg(dir string) *audit.Config {
+	return &audit.Config{LocalPath: filepath.ToSlash(dir)}
+}
+
+func TestDeriveDynamicVerifyEntryCookie(t *testing.T) {
+	dir := t.TempDir()
+	src := `package x;
+@WebServlet("/pathtraver-00/BenchmarkTest00065")
+public class BenchmarkTest00065 extends HttpServlet {
+  public void doPost(HttpServletRequest request, HttpServletResponse response) {
+    Cookie cookie = request.getCookies()[0];
+    if (cookie.getName().equals("BenchmarkTest00065")) {
+      String bar = cookie.getValue();
+      File f = new File(bar);
+    }
+  }
+}
+`
+	finding := deriveFixture(t, dir, "BenchmarkTest00065.java", src)
+	entry, note, ok := deriveDynamicVerifyEntry(finding, deriveCfg(dir))
+	if !ok {
+		t.Fatalf("derivation failed")
+	}
+	if entry.Method != "POST" || entry.Path != "/pathtraver-00/BenchmarkTest00065" || entry.TaintPosition != "cookie:BenchmarkTest00065" {
+		t.Errorf("entry = %+v", entry)
+	}
+	if note == "" {
+		t.Errorf("note empty")
+	}
+}
+
+func TestDeriveDynamicVerifyEntryHeader(t *testing.T) {
+	dir := t.TempDir()
+	src := `package x;
+@GetMapping("/pathtraver-01/BenchmarkTest01034")
+public class BenchmarkTest01034 {
+  public void doPost(HttpServletRequest request, HttpServletResponse response) {
+    String bar = request.getHeader("BenchmarkTest01034");
+  }
+}
+`
+	finding := deriveFixture(t, dir, "BenchmarkTest01034.java", src)
+	entry, _, ok := deriveDynamicVerifyEntry(finding, deriveCfg(dir))
+	if !ok {
+		t.Fatalf("derivation failed")
+	}
+	// doPost present → POST even though the route came from @GetMapping.
+	if entry.Method != "POST" || entry.Path != "/pathtraver-01/BenchmarkTest01034" || entry.TaintPosition != "header:BenchmarkTest01034" {
+		t.Errorf("entry = %+v", entry)
+	}
+}
+
+func TestDeriveDynamicVerifyEntryParam(t *testing.T) {
+	dir := t.TempDir()
+	src := `package x;
+@WebServlet("/pathtraver-00/BenchmarkTest01953")
+public class BenchmarkTest01953 extends HttpServlet {
+  public void doGet(HttpServletRequest request, HttpServletResponse response) {
+    String param = request.getParameter("vector");
+  }
+}
+`
+	finding := deriveFixture(t, dir, "BenchmarkTest01953.java", src)
+	entry, _, ok := deriveDynamicVerifyEntry(finding, deriveCfg(dir))
+	if !ok {
+		t.Fatalf("derivation failed")
+	}
+	if entry.Method != "GET" || entry.TaintPosition != "query" || entry.QueryParam != "vector" {
+		t.Errorf("entry = %+v", entry)
+	}
+}
+
+func TestDeriveDynamicVerifyEntryNegative(t *testing.T) {
+	dir := t.TempDir()
+	// No route annotation → not derivable.
+	finding := deriveFixture(t, dir, "Util.java", `package x; class Util { void f() {} }`)
+	if _, _, ok := deriveDynamicVerifyEntry(finding, deriveCfg(dir)); ok {
+		t.Errorf("derived an entry from a route-less source")
+	}
+	// Missing file → not derivable.
+	missing := &db.DBFinding{ID: 2, CWEID: "CWE-22", CodePath: "Nope.java"}
+	if _, _, ok := deriveDynamicVerifyEntry(missing, deriveCfg(dir)); ok {
+		t.Errorf("derived an entry from a missing file")
+	}
+	// Unknown language (non-read failure) is fine: the regex layer is generic.
+	finding2 := deriveFixture(t, dir, "Thing.py", `@app.route("/x")`+"\n")
+	if _, _, ok := deriveDynamicVerifyEntry(finding2, deriveCfg(dir)); ok {
+		t.Errorf("derived an entry without a servlet/spring route")
+	}
+}

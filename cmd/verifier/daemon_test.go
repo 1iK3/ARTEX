@@ -4,9 +4,11 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -182,6 +184,34 @@ func TestBuildReplayRequestCookieAndHeaderTemplates(t *testing.T) {
 	req4, _ := buildReplayRequest("http://h:1", e3, nil, "tok")
 	if got := req4.Header.Get("Authorization"); got != "Bearer " {
 		t.Fatalf("baseline Authorization = %q", got)
+	}
+}
+
+func TestBuildReplayRequestEncodeCookie(t *testing.T) {
+	// M6-4: payload Encode="url" percent-encodes the value at non-query
+	// injection points (cookie/header/body) — the app URL-decodes on arrival
+	// and RFC 6265 cookie-octet would otherwise break "/" and "=".
+	e := verifier.EntrySpec{Method: "GET", Path: "/pathtraver-00/BenchmarkTest00001", TaintPosition: "cookie:BenchmarkTest00001"}
+	pl := &verifier.Payload{ID: "p", Value: "../../../../etc/passwd", Encode: "url"}
+	req, err := buildReplayRequest("http://h:1", e, pl, "vt9")
+	if err != nil {
+		t.Fatalf("encode cookie: %v", err)
+	}
+	want := "BenchmarkTest00001=" + url.QueryEscape("../../../../etc/passwd")
+	if got := req.Header.Get("Cookie"); got != want {
+		t.Fatalf("encoded cookie = %q, want %q", got, want)
+	}
+	// Raw (no Encode) stays verbatim — back-compat.
+	reqRaw, _ := buildReplayRequest("http://h:1", e, &verifier.Payload{ID: "p", Value: "../../../../etc/passwd"}, "vt9")
+	if got := reqRaw.Header.Get("Cookie"); got != "BenchmarkTest00001=../../../../etc/passwd" {
+		t.Fatalf("raw cookie = %q", got)
+	}
+	// Body templates encode too.
+	eBody := verifier.EntrySpec{Method: "POST", Path: "/x", TaintPosition: "body", BodyTemplate: "vector=$PAYLOAD"}
+	reqBody, _ := buildReplayRequest("http://h:1", eBody, &verifier.Payload{ID: "p", Value: "a b/c=d", Encode: "url"}, "vt9")
+	body, _ := io.ReadAll(reqBody.Body)
+	if got := string(body); got != "vector="+url.QueryEscape("a b/c=d") {
+		t.Fatalf("encoded body = %q", got)
 	}
 }
 
