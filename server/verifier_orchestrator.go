@@ -95,6 +95,16 @@ func dynamicVerifyEntryFor(cwe string, dv *audit.DynamicVerifyConfig) (audit.Dyn
 			if override.ContentType != "" {
 				entry.ContentType = override.ContentType
 			}
+			if len(override.Headers) > 0 {
+				merged := make(map[string]string, len(entry.Headers)+len(override.Headers))
+				for k, v := range entry.Headers {
+					merged[k] = v
+				}
+				for k, v := range override.Headers {
+					merged[k] = v
+				}
+				entry.Headers = merged
+			}
 		}
 	}
 	return entry, ok
@@ -107,6 +117,24 @@ func contentTypeHeader(contentType string) map[string]string {
 		return nil
 	}
 	return map[string]string{"Content-Type": contentType}
+}
+
+// entryHeaders merges the entry's static headers over the Content-Type header
+// (task-level Headers win). Values may carry "$PAYLOAD" templates, which the
+// daemon substitutes per payload variant.
+func entryHeaders(entry audit.DynamicVerifyEntryConfig) map[string]string {
+	merged := contentTypeHeader(entry.ContentType)
+	if len(entry.Headers) == 0 {
+		return merged
+	}
+	out := make(map[string]string, len(merged)+len(entry.Headers))
+	for k, v := range merged {
+		out[k] = v
+	}
+	for k, v := range entry.Headers {
+		out[k] = v
+	}
+	return out
 }
 
 // validateDynamicVerifyEligibility gates a finding for dynamic verification:
@@ -209,7 +237,7 @@ func buildVerificationPlan(taskID int64, finding *db.DBFinding, auditConfig json
 			BodyTemplate:  entry.BodyTemplate,
 			TaintPosition: entry.TaintPosition,
 			QueryParam:    entry.QueryParam,
-			Headers:       contentTypeHeader(entry.ContentType),
+			Headers:       entryHeaders(entry),
 		},
 		Payloads: verifier.PayloadsForFinding(finding.CWEID, token),
 		Probe: verifier.ProbeSpec{

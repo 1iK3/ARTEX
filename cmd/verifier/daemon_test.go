@@ -137,6 +137,54 @@ func TestBuildReplayRequestBodyAndHeaderInjection(t *testing.T) {
 	}
 }
 
+func TestBuildReplayRequestCookieAndHeaderTemplates(t *testing.T) {
+	// Cookie-carrying entry: the payload replaces the named cookie value.
+	e := verifier.EntrySpec{Method: "GET", Path: "/pathtraver-00/BenchmarkTest00001", TaintPosition: "cookie:BenchmarkTest00001"}
+	req, err := buildReplayRequest("http://h:1", e, &verifier.Payload{ID: "p", Value: "../../../../etc/passwd"}, "vt9")
+	if err != nil {
+		t.Fatalf("cookie: %v", err)
+	}
+	if got := req.Header.Get("Cookie"); got != "BenchmarkTest00001=../../../../etc/passwd" {
+		t.Fatalf("cookie injection = %q", got)
+	}
+	// Baseline must not carry the injection cookie.
+	base, _ := buildReplayRequest("http://h:1", e, nil, "vt9")
+	if got := base.Header.Get("Cookie"); got != "" {
+		t.Fatalf("baseline cookie = %q, want none", got)
+	}
+	// A configured Cookie header is preserved and the taint cookie appended.
+	e2 := verifier.EntrySpec{Method: "GET", Path: "/x", TaintPosition: "cookie:BenchmarkTest00001",
+		Headers: map[string]string{"Cookie": "session=abc"}}
+	req2, _ := buildReplayRequest("http://h:1", e2, &verifier.Payload{ID: "p", Value: "evil"}, "vt9")
+	if got := req2.Header.Get("Cookie"); got != "session=abc; BenchmarkTest00001=evil" {
+		t.Fatalf("cookie append = %q", got)
+	}
+	// Header templates: $PAYLOAD in any header value is substituted per payload
+	// (business auth/context headers); static headers stay as configured.
+	e3 := verifier.EntrySpec{Method: "GET", Path: "/x", TaintPosition: "query", QueryParam: "q",
+		Headers: map[string]string{
+			"Authorization":   "Bearer $PAYLOAD",
+			"X-Forwarded-For": "$PAYLOAD",
+			"X-Static":        "keep",
+		}}
+	req3, _ := buildReplayRequest("http://h:1", e3, &verifier.Payload{ID: "p", Value: "vt-123"}, "tok")
+	if got := req3.Header.Get("Authorization"); got != "Bearer vt-123" {
+		t.Fatalf("Authorization template = %q", got)
+	}
+	if got := req3.Header.Get("X-Forwarded-For"); got != "vt-123" {
+		t.Fatalf("X-Forwarded-For template = %q", got)
+	}
+	if got := req3.Header.Get("X-Static"); got != "keep" {
+		t.Fatalf("static header = %q", got)
+	}
+	// Baseline substitutes the payload placeholder with the empty string
+	// rather than shipping a literal $PAYLOAD.
+	req4, _ := buildReplayRequest("http://h:1", e3, nil, "tok")
+	if got := req4.Header.Get("Authorization"); got != "Bearer " {
+		t.Fatalf("baseline Authorization = %q", got)
+	}
+}
+
 func TestReadTraceFileAndMarkToken(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "traces.jsonl")

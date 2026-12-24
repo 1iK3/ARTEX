@@ -374,6 +374,75 @@ func TestNormalizeDynamicVerifyServices(t *testing.T) {
 	}
 }
 
+func TestNormalizeDynamicVerifyEntryHeaders(t *testing.T) {
+	cfg := NormalizeDynamicVerifyConfig(&DynamicVerifyConfig{
+		Enabled:     true,
+		MaxFindings: 5,
+		Image:       "img:1",
+		App:         &DynamicVerifyApp{Jar: "/tmp/a.jar", Port: 8788},
+		Entries: map[string]*DynamicVerifyEntryConfig{
+			"CWE-22": {
+				Method: "get", Path: "  /pathtraver-00/BenchmarkTest00001  ",
+				TaintPosition: "cookie:BenchmarkTest00001",
+				Headers:       map[string]string{" X-Auth ": "  Bearer $PAYLOAD  ", "  ": "drop", "": "drop2"},
+			},
+		},
+	})
+	if cfg == nil {
+		t.Fatal("normalize returned nil")
+	}
+	e := cfg.Entries["CWE-22"]
+	if e == nil || e.Method != "GET" || e.Path != "/pathtraver-00/BenchmarkTest00001" ||
+		e.TaintPosition != "cookie:BenchmarkTest00001" {
+		t.Fatalf("entry = %+v", e)
+	}
+	if len(e.Headers) != 1 || e.Headers["X-Auth"] != "Bearer $PAYLOAD" {
+		t.Fatalf("headers normalization = %+v", e.Headers)
+	}
+}
+
+func TestValidateDynamicVerifyEntryPositions(t *testing.T) {
+	base := &DynamicVerifyConfig{
+		Enabled: true, MaxFindings: 5, Image: "img:1",
+		App: &DynamicVerifyApp{Jar: "/tmp/a.jar", Port: 8788},
+	}
+	valid := *base
+	valid.Entries = map[string]*DynamicVerifyEntryConfig{
+		"CWE-22": {Path: "/read", TaintPosition: "cookie:BenchmarkTest00001"},
+		"CWE-78": {Path: "/exec", TaintPosition: "header:X-Cmd"},
+		"CWE-89": {Path: "/sql", TaintPosition: "body"},
+		"CWE-79": {Path: "/echo", TaintPosition: "query"},
+	}
+	if err := validateDynamicVerifyConfig(&valid); err != nil {
+		t.Fatalf("valid positions rejected: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		pos  string
+		hdrs map[string]string
+		want string
+	}{
+		{"bare header", "header", nil, "taint_position"},
+		{"empty header name", "header:", nil, "taint_position"},
+		{"bad header name", "header:X Cmd", nil, "taint_position"},
+		{"empty cookie name", "cookie:", nil, "taint_position"},
+		{"bad cookie name", "cookie:a,b", nil, "taint_position"},
+		{"garbage", "form", nil, "taint_position"},
+		{"bad header key", "query", map[string]string{"X Bad": "v"}, "headers"},
+		{"crlf header value", "query", map[string]string{"X-A": "a\r\nb"}, "CR/LF"},
+	} {
+		c := *base
+		c.Entries = map[string]*DynamicVerifyEntryConfig{
+			"CWE-22": {Path: "/read", TaintPosition: tc.pos, Headers: tc.hdrs},
+		}
+		err := validateDynamicVerifyConfig(&c)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v (want %q)", tc.name, err, tc.want)
+		}
+	}
+}
+
 func TestValidateDynamicVerifyServices(t *testing.T) {
 	valid := NormalizeDynamicVerifyConfig(&DynamicVerifyConfig{
 		Enabled:     true,

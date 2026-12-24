@@ -113,6 +113,39 @@ func TestBuildVerificationPlanContentType(t *testing.T) {
 	}
 }
 
+// TestBuildVerificationPlanCookieAndHeaders verifies M5 taint sources: a
+// cookie-carrying entry and a header-template entry both reach the daemon plan
+// (taint_position + static headers with $PAYLOAD placeholders).
+func TestBuildVerificationPlanCookieAndHeaders(t *testing.T) {
+	cfg := `{"source_type":"local","local_path":"/workspaces/benchmark","depth":"quick","dynamic_verify":{"enabled":true,"languages":["java"],"max_findings":5,"app":{"jar":"/tmp/benchmark.war","port":8788},"entries":{"CWE-22":{"path":"/pathtraver-00/BenchmarkTest00001","taint_position":"cookie:BenchmarkTest00001"},"CWE-918":{"path":"/fetch","taint_position":"header:X-Target","headers":{"Authorization":"Bearer $PAYLOAD","X-Custom-Context":"$PAYLOAD"}}}}}`
+	taskID := int64(9)
+
+	plan, _, err := buildVerificationPlan(taskID, dynvFinding(taskID, "CWE-22", "BenchmarkTest00001.java", "candidate"), json.RawMessage(cfg))
+	if err != nil {
+		t.Fatalf("CWE-22 cookie plan: %v", err)
+	}
+	if plan.Entry.TaintPosition != "cookie:BenchmarkTest00001" {
+		t.Errorf("cookie taint position = %q", plan.Entry.TaintPosition)
+	}
+	if got := plan.Entry.Headers["Cookie"]; got != "" {
+		t.Errorf("unexpected static Cookie header: %q", got)
+	}
+
+	plan918, _, err := buildVerificationPlan(taskID, dynvFinding(taskID, "CWE-918", "SSRF.java", "candidate"), json.RawMessage(cfg))
+	if err != nil {
+		t.Fatalf("CWE-918 header plan: %v", err)
+	}
+	if plan918.Entry.TaintPosition != "header:X-Target" {
+		t.Errorf("header taint position = %q", plan918.Entry.TaintPosition)
+	}
+	if got := plan918.Entry.Headers["Authorization"]; got != "Bearer $PAYLOAD" {
+		t.Errorf("Authorization template = %q", got)
+	}
+	if got := plan918.Entry.Headers["X-Custom-Context"]; got != "$PAYLOAD" {
+		t.Errorf("X-Custom-Context template = %q", got)
+	}
+}
+
 // TestBuildVerificationPlanServices verifies M1 sidecar services are carried
 // into the daemon plan with the readiness contract intact.
 func TestBuildVerificationPlanServices(t *testing.T) {

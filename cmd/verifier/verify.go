@@ -435,12 +435,31 @@ func buildReplayRequest(base string, e verifier.EntrySpec, pl *verifier.Payload,
 	if err != nil {
 		return nil, err
 	}
+	payloadValue := ""
+	if pl != nil {
+		payloadValue = pl.Value
+	}
 	for k, v := range e.Headers {
+		// Header templates may carry the injection point itself (Authorization:
+		// Bearer $PAYLOAD, X-Forwarded-For: $PAYLOAD, custom auth headers...).
+		if strings.Contains(v, "$PAYLOAD") {
+			v = strings.ReplaceAll(v, "$PAYLOAD", payloadValue)
+		}
 		req.Header.Set(k, v)
 	}
 	if pl != nil {
-		if strings.HasPrefix(e.TaintPosition, "header:") {
+		switch {
+		case strings.HasPrefix(e.TaintPosition, "header:"):
 			req.Header.Set(strings.TrimPrefix(e.TaintPosition, "header:"), pl.Value)
+		case strings.HasPrefix(e.TaintPosition, "cookie:"):
+			if name := strings.TrimPrefix(e.TaintPosition, "cookie:"); name != "" {
+				pair := name + "=" + pl.Value
+				if prev := req.Header.Get("Cookie"); prev != "" {
+					req.Header.Set("Cookie", prev+"; "+pair)
+				} else {
+					req.Header.Set("Cookie", pair)
+				}
+			}
 		}
 		if e.TaintHeader != "" {
 			req.Header.Set(e.TaintHeader, token)

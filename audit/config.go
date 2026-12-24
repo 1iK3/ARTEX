@@ -142,6 +142,16 @@ type DynamicVerifyEntryConfig struct {
 	// "multipart/form-data; boundary=..." for multipart writes). Empty keeps
 	// the daemon default (text/plain for string bodies).
 	ContentType string `json:"content_type,omitempty"`
+	// Headers are static request headers replayed on both the baseline and the
+	// injection requests. A value containing "$PAYLOAD" receives each payload
+	// value verbatim, which covers business-defined auth/context headers:
+	//   Authorization: Bearer $PAYLOAD
+	//   X-Forwarded-For: $PAYLOAD
+	//   X-Custom-Context: $PAYLOAD
+	// Exercise such sinks by setting taint_position to header:<name> or by
+	// templating the header here; cookies are supported via
+	// taint_position=cookie:<name> (or a literal Cookie header).
+	Headers map[string]string `json:"headers,omitempty"`
 }
 
 // DynamicVerifyBudget bounds a single verification run.
@@ -400,6 +410,17 @@ func NormalizeDynamicVerifyConfig(cfg *DynamicVerifyConfig) *DynamicVerifyConfig
 			ee.QueryParam = strings.TrimSpace(ee.QueryParam)
 			ee.BodyTemplate = strings.TrimSpace(ee.BodyTemplate)
 			ee.ContentType = strings.TrimSpace(ee.ContentType)
+			if len(ee.Headers) > 0 {
+				headers := make(map[string]string, len(ee.Headers))
+				for k, v := range ee.Headers {
+					k, v = strings.TrimSpace(k), strings.TrimSpace(v)
+					if k == "" {
+						continue
+					}
+					headers[k] = v
+				}
+				ee.Headers = headers
+			}
 			if ee.Path == "" {
 				continue // drop entries without a route
 			}
@@ -490,10 +511,30 @@ func validateDynamicVerifyConfig(cfg *DynamicVerifyConfig) error {
 		if !strings.HasPrefix(strings.TrimSpace(e.Path), "/") {
 			return fmt.Errorf("dynamic_verify.entries[%s].path 必须以 / 开头", cwe)
 		}
-		switch e.TaintPosition {
-		case "", "query", "body", "path", "header":
+		pos := strings.TrimSpace(e.TaintPosition)
+		switch pos {
+		case "", "query", "body", "path":
 		default:
-			return fmt.Errorf("dynamic_verify.entries[%s].taint_position 必须是 query|body|path|header", cwe)
+			name := ""
+			switch {
+			case strings.HasPrefix(pos, "header:"):
+				name = strings.TrimPrefix(pos, "header:")
+			case strings.HasPrefix(pos, "cookie:"):
+				name = strings.TrimPrefix(pos, "cookie:")
+			default:
+				return fmt.Errorf("dynamic_verify.entries[%s].taint_position 必须是 query|body|path|header:<name>|cookie:<name>", cwe)
+			}
+			if !headerTokenName(name) {
+				return fmt.Errorf("dynamic_verify.entries[%s].taint_position %q 的头/ Cookie 名非法", cwe, pos)
+			}
+		}
+		for k, v := range e.Headers {
+			if !headerTokenName(k) {
+				return fmt.Errorf("dynamic_verify.entries[%s].headers 头名 %q 非法", cwe, k)
+			}
+			if strings.ContainsAny(v, "\r\n") {
+				return fmt.Errorf("dynamic_verify.entries[%s].headers[%s] 不能包含 CR/LF", cwe, k)
+			}
 		}
 	}
 	seen := make(map[string]bool, len(cfg.Services))
@@ -973,4 +1014,21 @@ func validateBudgetValue(name string, value any) error {
 		return fmt.Errorf("budget %q 必须是非负数字", name)
 	}
 	return nil
+}
+
+// headerTokenName reports whether name is a valid HTTP header/Cookie token
+// (RFC 7230 tchar), i.e. safe to replay verbatim from a task config.
+func headerTokenName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for _, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case strings.ContainsRune("!#$%&'*+-.^_`|~", r):
+		default:
+			return false
+		}
+	}
+	return true
 }
