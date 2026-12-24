@@ -58,11 +58,24 @@ entry 配置新增位置类型：
 - 附加：M4 已实证 `header:<name>` 类（BenchmarkTest01908 confirmed / BenchmarkTest01034 partially_confirmed）；`headers` 模板集合由单测覆盖（Authorization/X-Forwarded-For 场景）。
 - 边界：Cookie 值字符集受限（RFC6265 cookie-octet，`/` 等分隔符需 URL 编码）；服务端 `URLDecoder.decode` 场景 payload 需保持明文（Benchmark 用例默认）。
 
+### 3.1 批量复验（2026-12-24，pathtraver cookie 源 5 例）
+
+| finding | 用例 | 入口（POST） | verdict | 关键证据 |
+|---|---|---|---|---|
+| 321 | BenchmarkTest00065 | `/pathtraver-00/BenchmarkTest00065` | **confirmed** | 5 token 轨迹（Cookie.init→Paths.get→Files.newInputStream/newByteChannel）；响应 2246/100/2238B |
+| 327 | BenchmarkTest00001 | `/pathtraver-00/BenchmarkTest00001` | **confirmed**（M5 validation 73） | 2 token 轨迹；2245/142/2237B |
+| 328 | BenchmarkTest00002 | `/pathtraver-00/BenchmarkTest00002` | partially_confirmed | 3 token 轨迹（Cookie.init→FileOutputStream.open，写路径 sink）；响应恒定 0B（写操作无响应差异，可达性已证明） |
+| 336 | BenchmarkTest00953 | `/pathtraver-01/BenchmarkTest00953` | **confirmed** | 3 token 轨迹（Cookie.init→FileInputStream.open）；106/0/98B |
+| 337 | BenchmarkTest00956 | `/pathtraver-01/BenchmarkTest00956` | **confirmed** | 3 token 轨迹（Cookie.init→FileInputStream.open）；106/0/98B |
+
+- 5/5 cookie 源 finding（真值均 `pathtraver,true,CWE-22`）均获得动态证据并回写 confirmed；结果与真值一致。
+- 操作方式暴露：每例需改任务配置 + 重启容器（4 次循环）→ M6 动因（见 M6 立项文档）。
+
 ## 4. 待办/遗留
 
 - cookie 值自动 URL 编码开关（M6 候选，payload 级 `encode` 标志）。
 - entry 无 per-finding 路径覆盖 —— 盲测多用例抽样需逐 case 配置（M6 候选：从 recon 路由表自动生成 entry）。
-- Benchmark cookie 源用例（pathtraver 00002/00065/00953/00956/00001 等）可按本能力批量复验。
+- ✅ Benchmark cookie 源用例批量复验已完成（2026-12-24）：321/328/336/337 + 327 共 5 例，3 confirmed + 1 partially_confirmed，5/5 回写 confirmed。
 
 ## 5. 提交
 
