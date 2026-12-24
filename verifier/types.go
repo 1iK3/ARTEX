@@ -120,6 +120,12 @@ type EntrySpec struct {
 	TaintPosition string `json:"taint_position,omitempty"`
 	// QueryParam when TaintPosition == "query": payload goes into this param's value.
 	QueryParam string `json:"query_param,omitempty"`
+	// TaintMulti (M7-2) repeats the payload under the same channel name so
+	// apps reading array/multi-value channels (getParameterValues("x")[0 or 1],
+	// getHeaders("x") enumerated values, repeated cookies) still see the taint
+	// in every slot: query: name=payload&name=payload, header: two lines,
+	// cookie: name=payload; name=payload.
+	TaintMulti bool `json:"taint_multi,omitempty"`
 }
 
 // Payload is one injection variant.
@@ -227,8 +233,11 @@ type ResponseRecord struct {
 	BodyHash   string `json:"body_hash"`
 	BodyLen    int    `json:"body_len"`
 	BodyPrefix string `json:"body_prefix,omitempty"` // first 512 bytes
-	LatencyMS  int64  `json:"latency_ms"`
-	Err        string `json:"err,omitempty"`
+	// TokenEcho (M7-4) is true when the response body contains the run token.
+	// Evidence only — verdict rules are unchanged unless auto_appeal is on.
+	TokenEcho bool   `json:"token_echo,omitempty"`
+	LatencyMS int64  `json:"latency_ms"`
+	Err       string `json:"err,omitempty"`
 }
 
 // EgressRecord is a denied/observed outbound attempt logged by the sink.

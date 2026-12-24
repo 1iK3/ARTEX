@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/audit"
@@ -45,6 +46,10 @@ type auditDynamicVerifyBatchRequest struct {
 	Findings   []auditDynamicVerifyBatchItem `json:"findings,omitempty"`
 	Confirm    bool                          `json:"confirm"`
 	Wait       bool                          `json:"wait"`
+	// Parallel runs the wait loop concurrently (M7-1). The verifier daemon
+	// bounds real concurrency (max_parallel); preview/enqueue stays serial so
+	// planning errors keep their per-finding ordering.
+	Parallel bool `json:"parallel"`
 }
 
 // auditDynamicVerifyStart builds (preview) or enqueues (confirm) one finding's
@@ -178,6 +183,12 @@ func (s *Server) auditDynamicVerifyBatch(w http.ResponseWriter, r *http.Request)
 	}
 
 	results := make([]map[string]any, 0, len(req.FindingIDs))
+	parallel := req.Parallel && req.Confirm && req.Wait
+	type waiter struct {
+		entry map[string]any
+		v     *db.DynamicValidation
+	}
+	waiters := make([]waiter, 0, len(req.FindingIDs))
 	for _, findingID := range req.FindingIDs {
 		entry := map[string]any{"finding_id": findingID}
 		results = append(results, entry)
@@ -204,20 +215,43 @@ func (s *Server) auditDynamicVerifyBatch(w http.ResponseWriter, r *http.Request)
 			entry["error"] = err.Error()
 			continue
 		}
-		if req.Wait {
-			pollCtx, cancel := context.WithTimeout(r.Context(), time.Duration(dv.Budget.TimeoutS)*time.Second+120*time.Second)
-			v, err = waitDynamicValidation(pollCtx, s.m.pg, v.ID)
-			cancel()
-			if err != nil {
-				entry["error"] = "等待结果超时: " + err.Error()
-				continue
-			}
-			entry["status"] = v.Status
-			entry["verdict"] = v.Verdict
-			continue
-		}
 		entry["validation_id"] = v.ID
 		entry["status"] = v.Status
+		if !req.Wait {
+			continue
+		}
+		if parallel {
+			waiters = append(waiters, waiter{entry: entry, v: v})
+			continue
+		}
+		pollCtx, cancel := context.WithTimeout(r.Context(), time.Duration(dv.Budget.TimeoutS)*time.Second+120*time.Second)
+		v, err = waitDynamicValidation(pollCtx, s.m.pg, v.ID)
+		cancel()
+		if err != nil {
+			entry["error"] = "等待结果超时: " + err.Error()
+			continue
+		}
+		entry["status"] = v.Status
+		entry["verdict"] = v.Verdict
+	}
+	if len(waiters) > 0 {
+		var wg sync.WaitGroup
+		for _, w := range waiters {
+			wg.Add(1)
+			go func(w waiter) {
+				defer wg.Done()
+				pollCtx, cancel := context.WithTimeout(r.Context(), time.Duration(dv.Budget.TimeoutS)*time.Second+120*time.Second)
+				defer cancel()
+				v, err := waitDynamicValidation(pollCtx, s.m.pg, w.v.ID)
+				if err != nil {
+					w.entry["error"] = "等待结果超时: " + err.Error()
+					return
+				}
+				w.entry["status"] = v.Status
+				w.entry["verdict"] = v.Verdict
+			}(w)
+		}
+		wg.Wait()
 	}
 	status := http.StatusOK
 	if req.Confirm {

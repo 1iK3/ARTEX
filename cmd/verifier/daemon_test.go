@@ -570,3 +570,91 @@ func io_readAll(r interface{ Read([]byte) (int, error) }) ([]byte, error) {
 		}
 	}
 }
+
+// M7-1: egress-sink port pool hands out distinct ports and frees them.
+func TestSinkPortPool(t *testing.T) {
+	s := &server{cfg: Config{SinkPort: 9394, MaxParallel: 2}, portInUse: make([]bool, 2)}
+	p1, r1 := s.takeSinkPort()
+	p2, r2 := s.takeSinkPort()
+	if p1 != 9394 || p2 != 9395 {
+		t.Fatalf("expected 9394,9395 got %d,%d", p1, p2)
+	}
+	if p3, _ := s.takeSinkPort(); p3 != -1 {
+		t.Fatalf("expected pool exhaustion, got %d", p3)
+	}
+	r1()
+	if p4, _ := s.takeSinkPort(); p4 != 9394 {
+		t.Fatalf("expected reuse of freed port, got %d", p4)
+	}
+	r2()
+}
+
+// M7-1: payload templates targeting :9394/ are rebound to the slot port.
+func TestRebindSinkPortPayloads(t *testing.T) {
+	p := &verifier.Plan{Payloads: []verifier.Payload{
+		{ID: "a", Value: "http://127.0.0.1:9394/denied?x=vt1"},
+		{ID: "b", Value: "http://127.0.0.1:9394/denied?x=vt2"},
+		{ID: "c", Value: "plain"},
+	}}
+	rebindSinkPortPayloads(p, 9396)
+	if got := p.Payloads[0].Value; got != "http://127.0.0.1:9396/denied?x=vt1" {
+		t.Fatalf("payload0: %q", got)
+	}
+	if got := p.Payloads[1].Value; got != "http://127.0.0.1:9396/denied?x=vt2" {
+		t.Fatalf("payload1: %q", got)
+	}
+	if got := p.Payloads[2].Value; got != "plain" {
+		t.Fatalf("payload2 must be untouched: %q", got)
+	}
+}
+
+// M7-2: multi-value injection — the payload repeats under the same name so
+// any index a getParameterValues/getHeaders consumer reads carries the taint.
+func TestBuildReplayRequestMulti(t *testing.T) {
+	base := "http://127.0.0.1:1"
+
+	// query: x=<payload>&x=<payload>
+	req, err := buildReplayRequest(base, verifier.EntrySpec{
+		Method: "GET", Path: "/v", TaintPosition: "query", QueryParam: "x", TaintMulti: true,
+	}, &verifier.Payload{ID: "p", Value: "' OR 1=1 --"}, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := req.URL.RawQuery; got != "x=%27+OR+1%3D1+--&x=%27+OR+1%3D1+--" {
+		t.Fatalf("query multi: %q", got)
+	}
+
+	// header: two identical payload values
+	req2, err := buildReplayRequest(base, verifier.EntrySpec{
+		Method: "GET", Path: "/v", TaintPosition: "header:X-Multi", TaintMulti: true,
+	}, &verifier.Payload{ID: "p", Value: "v2"}, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	vals := req2.Header.Values("X-Multi")
+	if len(vals) != 2 || vals[0] != "v2" || vals[1] != "v2" {
+		t.Fatalf("header multi: %v", vals)
+	}
+
+	// cookie: name=<payload>; name=<payload>
+	req3, err := buildReplayRequest(base, verifier.EntrySpec{
+		Method: "GET", Path: "/v", TaintPosition: "cookie:ck", TaintMulti: true,
+	}, &verifier.Payload{ID: "p", Value: "v3"}, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := req3.Header.Get("Cookie"); got != "ck=v3; ck=v3" {
+		t.Fatalf("cookie multi: %q", got)
+	}
+
+	// single-value cookie path unchanged (regression)
+	req4, err := buildReplayRequest(base, verifier.EntrySpec{
+		Method: "GET", Path: "/v", TaintPosition: "cookie:ck",
+	}, &verifier.Payload{ID: "p", Value: "v4"}, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := req4.Header.Get("Cookie"); got != "ck=v4" {
+		t.Fatalf("cookie single: %q", got)
+	}
+}

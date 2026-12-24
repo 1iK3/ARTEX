@@ -20,8 +20,14 @@ var (
 	deriveServletRouteRe = regexp.MustCompile(`@WebServlet\((?:\w+\s*=\s*)?["']([^"']+)["']`)
 	deriveSpringRouteRe  = regexp.MustCompile(`@(?:Request|Get|Post|Put|Patch|Delete)Mapping\((?:\w+\s*=\s*)?["']([^"']+)["']`)
 	deriveCookieNameRe   = regexp.MustCompile(`getName\(\)\s*\.\s*equals\(\s*"([^"]+)"\s*\)|new\s+Cookie\(\s*"([^"]+)"`)
-	deriveHeaderNameRe   = regexp.MustCompile(`getHeader\(\s*"([^"]+)"\s*\)`)
+	deriveHeaderNameRe   = regexp.MustCompile(`getHeader\(\s*"([^"]+)"\s*\)|getHeaders\(\s*"([^"]+)"\s*\)|@RequestHeader\(\s*(?:\w+\s*=\s*)?["']([^"']+)["']`)
 	deriveParamNameRe    = regexp.MustCompile(`getParameter\(\s*"([^"]+)"\s*\)`)
+	deriveParamValuesRe  = regexp.MustCompile(`getParameterValues\(\s*"([^"]+)"\s*\)`)
+	// deriveHeaderCandidates are middleware/de-facto headers probed when no
+	// explicit source accessor exists and the code shows proxy/IP features
+	// (M7-3). The payload lands in the candidate header.
+	deriveHeaderCandidates = []string{"X-Forwarded-For", "X-Real-IP", "X-Client-IP"}
+	deriveProxyHintRe      = regexp.MustCompile(`X-Forwarded-For|X-Real-IP|X-Client-IP|getRemoteAddr\(|getRemoteHost\(`)
 )
 
 // deriveMaxSourceBytes bounds the source file read (256KB, same spirit as the
@@ -81,13 +87,40 @@ func deriveDynamicVerifyEntry(finding *db.DBFinding, cfg *audit.Config) (*audit.
 			entry.QueryParam = "q"
 			note += "：query 源 q（cookie 名未识别）"
 		}
-	} else if m := deriveHeaderNameRe.FindStringSubmatch(src); len(m) == 2 {
-		entry.TaintPosition = "header:" + m[1]
-		note += "：header 源 " + m[1]
+	} else if m := deriveHeaderNameRe.FindStringSubmatch(src); len(m) > 1 {
+		name := m[1]
+		if name == "" {
+			name = m[2]
+		}
+		if name == "" {
+			name = m[3]
+		}
+		if name != "" {
+			entry.TaintPosition = "header:" + name
+			entry.TaintMulti = strings.HasPrefix(m[0], "getHeaders(")
+			note += "：header 源 " + name
+			if entry.TaintMulti {
+				note += "（多值）"
+			}
+		} else {
+			entry.TaintPosition = "query"
+			entry.QueryParam = "q"
+			note += "：query 源 q（header 名未识别）"
+		}
+	} else if m := deriveParamValuesRe.FindStringSubmatch(src); len(m) == 2 {
+		entry.TaintPosition = "query"
+		entry.QueryParam = m[1]
+		entry.TaintMulti = true
+		note += "：query 源 " + m[1] + "（多值）"
 	} else if m := deriveParamNameRe.FindStringSubmatch(src); len(m) == 2 {
 		entry.TaintPosition = "query"
 		entry.QueryParam = m[1]
 		note += "：query 源 " + m[1]
+	} else if deriveProxyHintRe.MatchString(src) {
+		// M7-3: middleware/IP features without an explicit accessor — probe
+		// the de-facto forwarded headers so trust-bound sinks get a chance.
+		entry.TaintPosition = "header:" + deriveHeaderCandidates[0]
+		note += "：header 候选 " + deriveHeaderCandidates[0] + "（proxy 特征，best-effort）"
 	} else {
 		entry.TaintPosition = "query"
 		entry.QueryParam = "q"

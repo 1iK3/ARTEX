@@ -108,6 +108,10 @@ type DynamicVerifyConfig struct {
 	// name via docker DNS; bridge-local traffic is ACCEPTed by the isolation
 	// rules while external egress stays denied. M1 addition (立项 M1-1).
 	Services []DynamicVerifyService `json:"services,omitempty"`
+	// AutoAppeal (M7-4) promotes partially_confirmed verdicts to confirmed
+	// when the replay responses echo the taint token (ResponseRecord.TokenEcho).
+	// Off by default: the four-state semantics stay unchanged unless asked.
+	AutoAppeal bool `json:"auto_appeal,omitempty"`
 }
 
 // DynamicVerifyService is one trusted sidecar container for a verification run.
@@ -159,6 +163,13 @@ type DynamicVerifyEntryConfig struct {
 	// app decodes on arrival (URLDecoder.decode). Empty keeps values verbatim.
 	// M6-4 addition.
 	Encode string `json:"encode,omitempty"`
+	// TaintMulti (M7-2) injects a second same-name value carrying the payload
+	// after a benign filler, for apps that read array/multi-value channels:
+	//   query   x=benign&x=<payload>      (getParameterValues("x")[1])
+	//   header  X: benign + X: <payload>  (getHeaders("x") second value)
+	//   cookie  x=benign; x=<payload>     (getCookies()[1])
+	// Off by default (single-value injection, the historical behavior).
+	TaintMulti bool `json:"taint_multi,omitempty"`
 }
 
 // NormalizeDynamicVerifyEntryConfig trims one replay entry and fills method /

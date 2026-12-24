@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -394,6 +395,7 @@ func replayRequest(client *http.Client, base string, e verifier.EntrySpec, pl *v
 		BodyHash:   "sha256:" + hex.EncodeToString(sum[:]),
 		BodyLen:    len(body),
 		BodyPrefix: string(body[:min(len(body), 512)]),
+		TokenEcho:  token != "" && bytes.Contains(body, []byte(token)), // M7-4 evidence
 		LatencyMS:  time.Since(start).Milliseconds(),
 	}
 	return rec, nil
@@ -422,7 +424,13 @@ func buildReplayRequest(base string, e verifier.EntrySpec, pl *verifier.Payload,
 			if qp == "" {
 				qp = "q"
 			}
+			// M7-2: multi-value channels repeat the payload under the same
+			// name so every index a getParameterValues consumer may read
+			// (values[0], values[1], joined values...) carries the taint.
 			target = appendQuery(target, qp, pl.Value)
+			if e.TaintMulti {
+				target = appendQuery(target, qp, pl.Value)
+			}
 		case e.TaintPosition == "body":
 			body = strings.NewReader(strings.ReplaceAll(e.BodyTemplate, "$PAYLOAD", payloadEncoded(pl)))
 		case strings.HasPrefix(e.TaintPosition, "header:"):
@@ -450,10 +458,17 @@ func buildReplayRequest(base string, e verifier.EntrySpec, pl *verifier.Payload,
 	if pl != nil {
 		switch {
 		case strings.HasPrefix(e.TaintPosition, "header:"):
-			req.Header.Set(strings.TrimPrefix(e.TaintPosition, "header:"), payloadValue)
+			h := strings.TrimPrefix(e.TaintPosition, "header:")
+			req.Header.Set(h, payloadValue)
+			if e.TaintMulti {
+				req.Header.Add(h, payloadValue)
+			}
 		case strings.HasPrefix(e.TaintPosition, "cookie:"):
 			if name := strings.TrimPrefix(e.TaintPosition, "cookie:"); name != "" {
 				pair := name + "=" + payloadValue
+				if e.TaintMulti {
+					pair = pair + "; " + pair
+				}
 				if prev := req.Header.Get("Cookie"); prev != "" {
 					req.Header.Set("Cookie", prev+"; "+pair)
 				} else {

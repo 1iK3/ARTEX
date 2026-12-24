@@ -34,12 +34,44 @@ import (
 var version = "dev"
 
 type server struct {
-	cfg     Config
-	docker  dockerRunner
-	token   string
-	mu      sync.Mutex // serializes runs (M0: one run at a time)
-	runCtx  context.Context
-	runDone chan struct{}
+	cfg    Config
+	docker dockerRunner
+	token  string
+	// slots bounds concurrent runs (M7-1): capacity = cfg.MaxParallel.
+	slots chan struct{}
+	// portMu guards portInUse — the per-run egress-sink port pool
+	// [cfg.SinkPort, cfg.SinkPort+MaxParallel).
+	portMu    sync.Mutex
+	portInUse []bool
+	runCtx    context.Context
+	runDone   chan struct{}
+}
+
+// takeSinkPort claims the first free egress-sink port. Returns (-1, nil) when
+// the pool is exhausted (caller holds a slot, so this only happens on misuse).
+func (s *server) takeSinkPort() (int, func()) {
+	s.portMu.Lock()
+	defer s.portMu.Unlock()
+	for i, used := range s.portInUse {
+		if !used {
+			s.portInUse[i] = true
+			port := s.cfg.SinkPort + i
+			return port, func() {
+				s.portMu.Lock()
+				s.portInUse[i] = false
+				s.portMu.Unlock()
+			}
+		}
+	}
+	return -1, func() {}
+}
+
+// rebindSinkPortPayloads rewrites the default sink-port references ("<host>:9394/")
+// in payload templates to the given per-run slot port (M7-1).
+func rebindSinkPortPayloads(p *verifier.Plan, port int) {
+	for i := range p.Payloads {
+		p.Payloads[i].Value = strings.ReplaceAll(p.Payloads[i].Value, ":9394/", fmt.Sprintf(":%d/", port))
+	}
 }
 
 func main() {
@@ -73,9 +105,16 @@ func main() {
 		runSelfCheck(d, cfg)
 		return
 	}
-	s := &server{cfg: cfg, docker: d, token: *token, runDone: make(chan struct{})}
-	log.Printf("artex-verifier %s — control API on %s (allowlist %d images, sink :%d)",
-		version, *addr, len(cfg.Allowlist), cfg.SinkPort)
+	s := &server{
+		cfg:       cfg,
+		docker:    d,
+		token:     *token,
+		slots:     make(chan struct{}, cfg.MaxParallel),
+		portInUse: make([]bool, cfg.MaxParallel),
+		runDone:   make(chan struct{}),
+	}
+	log.Printf("artex-verifier %s — control API on %s (allowlist %d images, sink :%d-%d, max_parallel %d)",
+		version, *addr, len(cfg.Allowlist), cfg.SinkPort, cfg.SinkPort+cfg.MaxParallel-1, cfg.MaxParallel)
 	httpSrv := &http.Server{
 		Addr:              *addr,
 		Handler:           s.routes(),
@@ -152,8 +191,25 @@ func (s *server) handleVerify(w http.ResponseWriter, r *http.Request) {
 		p.Egress.SinkPort = s.cfg.SinkPort
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	// M7-1: acquire a concurrency slot, then a unique egress-sink port.
+	select {
+	case s.slots <- struct{}{}:
+		defer func() { <-s.slots }()
+	case <-r.Context().Done():
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "busy"})
+		return
+	}
+	port, release := s.takeSinkPort()
+	defer release()
+	if port < 0 {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "no sink port free"})
+		return
+	}
+	p.Egress.SinkPort = port
+	// Payload templates target the default sink port; rebind them to this
+	// run's slot port so the DNAT rule and the payload agree.
+	rebindSinkPortPayloads(&p, port)
+
 	ctx, cancel := context.WithTimeout(r.Context(), p.Budget.TimeoutNS)
 	defer cancel()
 	res := runVerification(ctx, s.docker, s.cfg, &p)

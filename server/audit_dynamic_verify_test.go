@@ -544,3 +544,44 @@ func TestDynamicVerifyRoutesRegistered(t *testing.T) {
 		}
 	}
 }
+
+// M7-2: the task-level entry carries taint_multi into the daemon plan.
+func TestBuildVerificationPlanTaintMulti(t *testing.T) {
+	cfg := `{"source_type":"local","local_path":"/workspaces/benchmark","depth":"quick","dynamic_verify":{"enabled":true,"languages":["java"],"max_findings":5,"app":{"jar":"/tmp/benchmark.war","port":8788},"entries":{"CWE-89":{"path":"/sqli/BenchmarkTest00014","taint_position":"query","query_param":"vector","taint_multi":true}}}}`
+	taskID := int64(9)
+	plan, _, err := buildVerificationPlan(taskID, dynvFinding(taskID, "CWE-89", "BenchmarkTest00014.java", "candidate"), json.RawMessage(cfg), nil)
+	if err != nil {
+		t.Fatalf("buildVerificationPlan: %v", err)
+	}
+	if !plan.Entry.TaintMulti {
+		t.Errorf("Entry.TaintMulti = false, want true")
+	}
+	if plan.Entry.QueryParam != "vector" {
+		t.Errorf("QueryParam = %q", plan.Entry.QueryParam)
+	}
+}
+
+// M7-4: auto_appeal surfaces from the task config.
+func TestDynamicVerifyConfigAutoAppeal(t *testing.T) {
+	task := &Task{ID: "9", AuditConfig: json.RawMessage(`{"source_type":"local","local_path":"/w","depth":"quick","dynamic_verify":{"enabled":true,"languages":["java"],"max_findings":5,"auto_appeal":true}}`)}
+	dv, err := dynamicVerifyConfigForTask(task)
+	if err != nil {
+		t.Fatalf("dynamicVerifyConfigForTask: %v", err)
+	}
+	if !dv.AutoAppeal {
+		t.Errorf("AutoAppeal = false, want true")
+	}
+}
+
+// M7-4: token echo evidence detection.
+func TestDynamicResponsesEchoToken(t *testing.T) {
+	if dynamicResponsesEchoToken(nil, "tok") {
+		t.Errorf("nil responses must not echo")
+	}
+	if dynamicResponsesEchoToken([]verifier.ResponseRecord{{PayloadID: "a", TokenEcho: false}}, "tok") {
+		t.Errorf("no echo flag must not report echo")
+	}
+	if !dynamicResponsesEchoToken([]verifier.ResponseRecord{{PayloadID: "", TokenEcho: false}, {PayloadID: "a", TokenEcho: true}}, "tok") {
+		t.Errorf("echo flag must be detected")
+	}
+}

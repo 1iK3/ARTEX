@@ -250,6 +250,7 @@ func buildVerificationPlan(taskID int64, finding *db.DBFinding, auditConfig json
 			BodyTemplate:  entry.BodyTemplate,
 			TaintPosition: entry.TaintPosition,
 			QueryParam:    entry.QueryParam,
+			TaintMulti:    entry.TaintMulti, // M7-2
 			Headers:       entryHeaders(*entry),
 		},
 		Payloads: verifier.PayloadsForFinding(finding.CWEID, token),
@@ -454,13 +455,27 @@ func dynamicResponsesDiffer(responses []verifier.ResponseRecord) bool {
 	return false
 }
 
+// dynamicResponsesEchoToken reports whether any replay response carried the
+// run token in its body (M7-4 evidence for auto_appeal).
+func dynamicResponsesEchoToken(responses []verifier.ResponseRecord, token string) bool {
+	if token == "" {
+		return false
+	}
+	for _, r := range responses {
+		if r.TokenEcho {
+			return true
+		}
+	}
+	return false
+}
+
 // ---------------------------------------------------------------- runner ----
 
-// runVerification executes one persisted validation serially (M0: one daemon
-// run at a time), stores raw evidence, computes the verdict, and applies it to
-// the finding when the verdict changes it. All DB writes after the run use a
+// runVerification executes one persisted validation (the daemon bounds
+// concurrency, M7-1), stores raw evidence, computes the verdict, and applies it
+// to the finding when the verdict changes it. All DB writes after the run use a
 // fresh background context so a request/run timeout never loses the evidence.
-func (s *Server) runVerification(v *db.DynamicValidation, plan *verifier.Plan) {
+func (s *Server) runVerification(v *db.DynamicValidation, plan *verifier.Plan, autoAppeal bool) {
 	ctx, cancel := context.WithTimeout(s.ctx, time.Duration(plan.Budget.TimeoutNS)+verifierRunTimeoutMargin)
 	defer cancel()
 
@@ -472,6 +487,14 @@ func (s *Server) runVerification(v *db.DynamicValidation, plan *verifier.Plan) {
 	}
 
 	verdict, reason, evidence := computeDynamicVerdict(res)
+	if verdict == db.DynamicVerdictPartiallyConfirmed && autoAppeal &&
+		dynamicResponsesEchoToken(res.Responses, plan.Token) {
+		// M7-4: the app echoed the taint token — a stronger signal than a
+		// mere constant-body diff absence. Promote on request only.
+		verdict = db.DynamicVerdictConfirmed
+		reason = "sink 命中 token 且响应回显 token（auto_appeal）"
+		evidence = append(evidence, map[string]any{"type": "iast-auto-appeal", "token_echo": true})
+	}
 	tracesJSON, _ := json.Marshal(res.Traces)
 	responsesJSON, _ := json.Marshal(res.Responses)
 	evidenceJSON, _ := json.Marshal(evidence)
@@ -594,7 +617,8 @@ func auditGatesFromSession(session *db.AuditSession) (map[string]audit.GateResul
 	return object.Gates, nil
 }
 
-// enqueueVerification persists the validation row and starts the serial run.
+// enqueueVerification persists the validation row and starts the run. The
+// daemon bounds concurrency (M7-1); the server no longer serializes runs.
 func (s *Server) enqueueVerification(ctx context.Context, t *Task, findingID int64, plan *verifier.Plan) (*db.DynamicValidation, error) {
 	taskID, err := parseTaskID(t.ID)
 	if err != nil {
@@ -605,10 +629,12 @@ func (s *Server) enqueueVerification(ctx context.Context, t *Task, findingID int
 	if err != nil {
 		return nil, err
 	}
+	autoAppeal := false
+	if dv, err := dynamicVerifyConfigForTask(t); err == nil {
+		autoAppeal = dv.AutoAppeal // M7-4
+	}
 	go func() {
-		s.verifierMu.Lock()
-		defer s.verifierMu.Unlock()
-		s.runVerification(v, plan)
+		s.runVerification(v, plan, autoAppeal)
 	}()
 	return v, nil
 }

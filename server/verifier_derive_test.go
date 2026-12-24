@@ -5,6 +5,7 @@ package server
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Autumn-27/artex/audit"
@@ -107,5 +108,77 @@ func TestDeriveDynamicVerifyEntryNegative(t *testing.T) {
 	finding2 := deriveFixture(t, dir, "Thing.py", `@app.route("/x")`+"\n")
 	if _, _, ok := deriveDynamicVerifyEntry(finding2, deriveCfg(dir)); ok {
 		t.Errorf("derived an entry without a servlet/spring route")
+	}
+}
+
+// M7-2: getParameterValues derives a multi-value query entry.
+func TestDeriveDynamicVerifyEntryParamValues(t *testing.T) {
+	dir := t.TempDir()
+	src := `package x;
+@WebServlet("/sqli/BenchmarkTest00014")
+public class BenchmarkTest00014 extends HttpServlet {
+  public void doPost(HttpServletRequest request, HttpServletResponse response) {
+    String[] values = request.getParameterValues("vector");
+    String bar = values[1];
+  }
+}
+`
+	finding := deriveFixture(t, dir, "BenchmarkTest00014.java", src)
+	entry, note, ok := deriveDynamicVerifyEntry(finding, deriveCfg(dir))
+	if !ok {
+		t.Fatalf("derivation failed")
+	}
+	if entry.Method != "POST" || entry.TaintPosition != "query" || entry.QueryParam != "vector" || !entry.TaintMulti {
+		t.Errorf("entry = %+v", entry)
+	}
+	if !strings.Contains(note, "多值") {
+		t.Errorf("note should mention multi: %q", note)
+	}
+}
+
+// M7-2/3: getHeaders and @RequestHeader derive header entries (multi / single).
+func TestDeriveDynamicVerifyEntryHeadersAnno(t *testing.T) {
+	dir := t.TempDir()
+	src := `package x;
+@PostMapping("/h")
+public class C {
+  public void doPost(HttpServletRequest request) {
+    Enumeration<String> hs = request.getHeaders("X-Forwarded-For");
+    String bar = request.getHeader("X-Bench-Key");
+  }
+}
+`
+	finding := deriveFixture(t, dir, "H.java", src)
+	entry, _, ok := deriveDynamicVerifyEntry(finding, deriveCfg(dir))
+	if !ok {
+		t.Fatalf("derivation failed")
+	}
+	if entry.TaintPosition != "header:X-Forwarded-For" || !entry.TaintMulti {
+		t.Errorf("getHeaders should win with multi: %+v", entry)
+	}
+}
+
+// M7-3: proxy-feature sources without an explicit accessor probe candidates.
+func TestDeriveDynamicVerifyEntryProxyCandidate(t *testing.T) {
+	dir := t.TempDir()
+	src := `package x;
+@WebServlet("/trustbound/BenchmarkTest00051")
+public class BenchmarkTest00051 extends HttpServlet {
+  public void doPost(HttpServletRequest request, HttpServletResponse response) {
+    String ip = request.getRemoteAddr();
+    boolean trusted = ip.startsWith("10.");
+  }
+}
+`
+	finding := deriveFixture(t, dir, "BenchmarkTest00051.java", src)
+	entry, note, ok := deriveDynamicVerifyEntry(finding, deriveCfg(dir))
+	if !ok {
+		t.Fatalf("derivation failed")
+	}
+	if entry.TaintPosition != "header:X-Forwarded-For" {
+		t.Errorf("expected proxy candidate header, got %+v", entry)
+	}
+	if !strings.Contains(note, "候选") {
+		t.Errorf("note should mention candidate: %q", note)
 	}
 }
